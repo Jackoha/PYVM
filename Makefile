@@ -4,14 +4,15 @@
 #   make busybox                      download a static riscv64 busybox
 #   make rootfs                       build rootfs.cpio (initramfs) and disk.img (ext4)
 #   make kernel LINUX=../linux-6.1.74 build Image from your Linux source tree
+#                                     (KERNEL_OUT=Image-mine names it otherwise)
 #   make kernels                      list the Linux versions kernel.org offers
 #   make get-kernel VER=6.6.162       download that version -> Image-6.6.162
-#   make run                          boot Image + rootfs.cpio
-#   make run-disk                     boot Image with disk.img as the root filesystem
+#   make run                          boot Alpine: files kept, apk works (default)
+#   make run-initrd                   boot the busybox initramfs: nothing is kept
+#   make run-disk                     boot busybox on disk.img: files kept, no apk
 #   make alpine                       build alpine.img (Alpine Linux: apk, curl)
 #   make apk PKG="htop jq"            install packages into alpine.img from the HOST
 #                                     (seconds, instead of minutes inside the VM)
-#   make run-alpine                   boot Alpine (a package manager in the guest)
 #   make run NET='user,hostfwd=tcp::8080-:80'   boot with a host port forwarded in
 #   make test                         boot, run shell checks, power off (headless)
 #   make test-net                     the same, plus the network checks
@@ -25,11 +26,20 @@ PYTHON  ?= python3
 LINUX   ?= linux-6.1.74
 CONFIG  ?= tiny
 MEM     ?= 128
-IMAGE   ?= Image
+# Prefer ./Image, else the newest Image-<version> that tools/get_kernel.py or
+# the boot menu left here, so `make run` does not ignore a kernel you fetched.
+IMAGE   ?= $(firstword $(shell ls -t Image Image-* 2>/dev/null) Image)
+# Where `make kernel` writes.  Kept separate from IMAGE, which resolves to a
+# kernel that already exists -- building would otherwise overwrite it.
+KERNEL_OUT ?= Image
 NET     ?= user
 
+# Alpine wants more room than the busybox initramfs, but `make run MEM=512`
+# must still win, so only the built-in default is raised.
+ALPINE_MEM = $(if $(filter command line,$(origin MEM)),$(MEM),256)
+
 .PHONY: busybox rootfs kernel kernels get-kernel alpine apk \
-	run run-disk run-alpine \
+	run run-initrd run-disk run-alpine \
 	test test-net test-slirp test-persist test-launcher test-applets test-jit boot-phases
 
 busybox: busybox.static
@@ -48,7 +58,16 @@ disk.img:
 	$(PYTHON) tools/mkrootfs.py --busybox busybox.static --ext4 $@ --size 64
 
 kernel:
-	tools/build_linux.sh $(LINUX) $(CONFIG) $(abspath $(IMAGE))
+	tools/build_linux.sh $(LINUX) $(CONFIG) $(abspath $(KERNEL_OUT))
+
+# Only reached when there is no kernel image at all; make's own message for a
+# missing prerequisite does not say what to do about it.
+Image:
+	@echo 'No kernel image here.  Either fetch one:'                    >&2
+	@echo '    make get-kernel VER=6.6.162      (see: make kernels)'    >&2
+	@echo 'or build one from a source tree:'                            >&2
+	@echo '    make kernel LINUX=/path/to/linux-6.1.74'                 >&2
+	@exit 1
 
 # Fetch a kernel version from kernel.org and build it (also on `g` in the menu).
 kernels:
@@ -67,14 +86,16 @@ apk: alpine.img
 	@test -n "$(PKG)" || { echo 'usage: make apk PKG="htop jq"'; exit 1; }
 	$(PYTHON) tools/mkalpine.py --into alpine.img $(patsubst %,--pkg %,$(PKG))
 
-run: $(IMAGE) rootfs.cpio
+# The default root is Alpine on a disk: an initramfs forgets everything at
+# poweroff and busybox has no package manager.  run-initrd is the old default.
+run run-alpine: $(IMAGE) alpine.img
+	$(PYTHON) -m pyvm -k $(IMAGE) -d alpine.img -m $(ALPINE_MEM) --net $(NET)
+
+run-initrd: $(IMAGE) rootfs.cpio
 	$(PYTHON) -m pyvm -k $(IMAGE) -i rootfs.cpio -m $(MEM) --net $(NET)
 
 run-disk: $(IMAGE) disk.img
 	$(PYTHON) -m pyvm -k $(IMAGE) -d disk.img -m $(MEM) --net $(NET)
-
-run-alpine: $(IMAGE) alpine.img
-	$(PYTHON) -m pyvm -k $(IMAGE) -d alpine.img -m 256 --net $(NET)
 
 test: $(IMAGE) rootfs.cpio
 	$(PYTHON) tests/boot_linux.py --kernel $(IMAGE) --initrd rootfs.cpio --mem $(MEM)

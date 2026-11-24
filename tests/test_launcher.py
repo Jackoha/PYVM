@@ -165,6 +165,59 @@ def t_root_kind(cfg):
         print('   root kinds offered: %s' % ', '.join(sorted(seen)))
 
 
+@test('a root is ranked by whether it keeps files and has a package manager')
+def t_root_rank(cfg):
+    best = launcher.root_rank('Alpine 3.20.10, ext4 disk, 512M', 'disk')
+    plain = launcher.root_rank('busybox, ext4 disk, 64M', 'disk')
+    ram = launcher.root_rank('initramfs (cpio), 1021K', 'initrd')
+    assert best < plain < ram, \
+        'ranking is wrong: alpine %d, busybox disk %d, initramfs %d' % (best, plain, ram)
+
+
+@test('the menu starts on a persistent root with apk, not on the initramfs')
+def t_default_root(cfg):
+    import shutil
+    import tempfile
+    root = tempfile.mkdtemp(prefix='pyvm-test-')
+    try:
+        kernel = fake_image(root)
+        cpio = os.path.join(root, 'rootfs.cpio')
+        with open(cpio, 'wb') as f:                  # a plausible initramfs
+            f.write(b'070701' + b'0' * 104 + b'TRAILER!!!\0')
+
+        def menu_for(root):
+            return launcher.Menu(root, probe=launcher.Probe(root, path=cfg))
+
+        # only an initramfs: it has to be the choice
+        chosen = menu_for(root).by_key['root'].value
+        assert chosen and chosen[0] == cpio, 'picked %r, wanted the initramfs' % (chosen,)
+
+        # a disk appears -> it wins, because an initramfs loses your files.
+        # describe() is stubbed so the test needs no real ext4 image.
+        disk = os.path.join(root, 'alpine.img')
+        open(disk, 'wb').close()
+        real_discover, real_describe = launcher.discover, launcher.Probe.describe
+        launcher.discover = lambda r=root: ([kernel],
+                                           [(cpio, 'initrd'), (disk, 'disk')])
+        launcher.Probe.describe = lambda self, path, kernel=False: (
+            'Alpine 3.20.10, ext4 disk, 512M' if path == disk
+            else 'initramfs (cpio), 1K')
+        try:
+            m = menu_for(root)
+            chosen = m.by_key['root'].value
+            assert chosen and chosen[0] == disk, 'picked %r, wanted the disk' % (chosen,)
+            assert '-d' in m.argv(), 'the disk was not passed as -d: %s' % m.argv()
+            # and a busybox disk still beats the initramfs
+            launcher.Probe.describe = lambda self, path, kernel=False: (
+                'busybox, ext4 disk, 64M' if path == disk else 'initramfs (cpio), 1K')
+            chosen = menu_for(root).by_key['root'].value
+            assert chosen and chosen[0] == disk, 'picked %r, wanted the disk' % (chosen,)
+        finally:
+            launcher.discover, launcher.Probe.describe = real_discover, real_describe
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
+
 @test('a bad instruction limit is refused before booting')
 def t_validate(cfg):
     menu = fresh_menu(cfg)

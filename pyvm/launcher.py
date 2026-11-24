@@ -456,6 +456,21 @@ class Line(Field):
 KEYS = ' ↑↓ move   ←→ change   enter boot   e edit   g get kernel   s save   q quit '
 
 
+def root_rank(description, kind):
+    """How good a default a root filesystem is; lower wins.
+
+    Two things make the difference between a VM you can use and one you only
+    look at: it has to keep what you did, and it has to be able to install
+    things.  So a disk image beats an initramfs (which is RAM and is gone at
+    poweroff), and a disk with a distribution on it beats a bare busybox one
+    (no package manager).  `description` is what Probe.describe() returned,
+    e.g. 'Alpine 3.20.10, ext4 disk, 512M' or 'busybox, ext4 disk, 64M'.
+    """
+    if kind != 'disk':
+        return 2
+    return 1 if 'busybox' in description.lower() else 0
+
+
 class Menu:
     def __init__(self, root='.', probe=None):
         self.root = root
@@ -463,14 +478,20 @@ class Menu:
         kernels, roots = discover(root)
         kopts = self.kernel_options(kernels)
         ropts = [(None, 'no root filesystem (the kernel will panic)')]
+        ranks = []
         for path, kind in roots:
             tag = 'initramfs, in RAM: changes are lost' if kind == 'initrd' \
                 else 'disk: changes are saved'
-            ropts.append(((path, kind), '%s  --  %s' % (self.probe.describe(path), tag)))
+            desc = self.probe.describe(path)
+            ropts.append(((path, kind), '%s  --  %s' % (desc, tag)))
+            ranks.append((root_rank(desc, kind), len(ropts) - 1))
+        # start on the most useful root found rather than the first one: one
+        # that keeps the guest's files, and that has a package manager
+        default_root = min(ranks)[1] if ranks else 0
         self.fields = [
             Pick('kernel', 'Kernel', kopts,
                  help='which kernel image to boot -- g fetches another version'),
-            Pick('root', 'Root filesystem', ropts, index=1 if len(ropts) > 1 else 0,
+            Pick('root', 'Root filesystem', ropts, index=default_root,
                  help='initramfs lives in RAM; a disk image keeps your changes'),
             Pick('mem', 'Memory', [(m, '%d MiB of guest RAM' % m) for m in MEM_CHOICES],
                  index=MEM_CHOICES.index(256), help='RAM given to the guest',

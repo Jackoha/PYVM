@@ -1,13 +1,16 @@
 #!/usr/bin/env bash
 # Build everything that is missing, then boot Linux on pyvm (RISC-V RV64GC).
 #
-#   ./run.sh                  build what is missing, boot with the initramfs
-#   ./run.sh --disk           boot with disk.img (ext4) as the root filesystem
-#   ./run.sh --alpine         boot Alpine Linux (alpine.img) -- has curl and apk
+#   ./run.sh                  build what is missing, boot Alpine (alpine.img):
+#                             your files are kept, and apk installs software
+#   ./run.sh --initrd         boot the busybox initramfs instead: nothing is
+#                             built but the kernel, and nothing is kept either
+#   ./run.sh --disk           boot busybox on disk.img (ext4): files kept, no apk
+#   ./run.sh --alpine         the default, named explicitly
 #   ./run.sh --defconfig      use a stock-defconfig kernel (Image-defconfig) instead
 #   ./run.sh --rebuild        rebuild the kernel even if an Image already exists
 #   ./run.sh --build-only     build everything, do not boot
-#   ./run.sh --mem 256        RAM size in MiB (default 128)
+#   ./run.sh --mem 256        RAM size in MiB (default 128, or 256 for Alpine)
 #   ./run.sh --net SPEC       network backend (default: user; see --net none, tap)
 #   ./run.sh --hostfwd SPEC   forward a host port into the guest (repeatable),
 #                             e.g. --hostfwd tcp::8080-:80   (see README)
@@ -18,6 +21,7 @@
 #   2. Image              build the kernel (tools/build_linux.sh, applies linux/patches)
 #   3. busybox.static     download a static riscv64 busybox (Alpine)
 #   4. rootfs.cpio        initramfs  (disk.img is only created if missing, never overwritten)
+#   4b. alpine.img        Alpine with apk and curl, ~30 MiB downloaded (default root)
 #   5. boot               python3 -m pyvm ...
 #
 # In the VM: `poweroff -f` shuts down, Ctrl-A then X quits immediately.
@@ -33,7 +37,11 @@ LINUX_SHA256=b7fbd1d79faed2ce3570ef79dc1223e4e19c868b86326b14a435db56ebbb2022
 
 PYTHON=${PYTHON:-python3}
 CONFIG=tiny
-BOOT=initrd
+# Default to Alpine on a disk: an initramfs forgets everything at poweroff and
+# busybox has no package manager, which makes for a VM you cannot do much with.
+# Falls back to the initramfs if alpine.img cannot be built (see step 4b).
+BOOT=alpine
+BOOT_GIVEN=0
 REBUILD=0
 RUN=1
 MEM=128
@@ -41,12 +49,13 @@ NET=user
 FWD=
 EXTRA=()
 
-usage() { sed -n '2,21p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
+usage() { sed -n '2,27p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
 
 while [ $# -gt 0 ]; do
     case "$1" in
-        --disk)       BOOT=disk ;;
-        --alpine)     BOOT=alpine ;;
+        --initrd|--busybox) BOOT=initrd; BOOT_GIVEN=1 ;;
+        --disk)       BOOT=disk;   BOOT_GIVEN=1 ;;
+        --alpine)     BOOT=alpine; BOOT_GIVEN=1 ;;
         --defconfig)  CONFIG=defconfig ;;
         --rebuild)    REBUILD=1 ;;
         --build-only) RUN=0 ;;
@@ -62,6 +71,16 @@ done
 
 IMAGE=Image
 [ "$CONFIG" = defconfig ] && IMAGE=Image-defconfig
+
+# `make get-kernel`, and `g` in the boot menu, name the image after its version
+# (Image-6.6.162), so a plain ./Image may well not exist.  Boot the newest one
+# that is here rather than building another kernel from source for no reason.
+if [ "$CONFIG" = tiny ] && [ ! -f Image ]; then
+    found=$(ls -t Image-* 2>/dev/null | head -1 || true)
+    if [ -n "$found" ]; then
+        IMAGE=$found
+    fi
+fi
 
 step() { printf '\n\033[1;36m==> %s\033[0m\n' "$*"; }
 die()  { printf '\033[1;31merror:\033[0m %s\n' "$*" >&2; exit 1; }
@@ -162,12 +181,26 @@ else
 fi
 
 # ---------------------------------------------------------------- 4b. Alpine
+# This is the default root, so a failure here must not be fatal unless the user
+# asked for Alpine by name: fall back to the initramfs and say what was lost.
+fallback() {
+    if [ "$BOOT_GIVEN" = 1 ]; then
+        die "$1"
+    fi
+    printf '\033[1;33mwarning:\033[0m %s\n' "$1" >&2
+    echo "         Booting the busybox initramfs instead: your files will NOT be" >&2
+    echo "         kept and there is no apk.  ./run.sh --alpine retries Alpine." >&2
+    BOOT=initrd
+}
 if [ "$BOOT" = alpine ] && [ ! -f alpine.img ]; then
     if command -v mke2fs >/dev/null 2>&1 || [ -x /sbin/mke2fs ]; then
-        step "Building alpine.img (Alpine Linux with apk and curl, ~30 MiB used)"
-        "$PYTHON" tools/mkalpine.py --ext4 alpine.img --size 512
+        step "Building alpine.img (Alpine Linux with apk and curl, ~30 MiB downloaded)"
+        if ! "$PYTHON" tools/mkalpine.py --ext4 alpine.img --size 512; then
+            rm -f alpine.img
+            fallback "could not build alpine.img (no network, or the Alpine mirror is down)"
+        fi
     else
-        die "mke2fs (e2fsprogs) is needed to create alpine.img"
+        fallback "mke2fs (e2fsprogs) is needed to create alpine.img"
     fi
 elif [ "$BOOT" = alpine ]; then
     step "Alpine disk: alpine.img (present, kept as is)"
@@ -182,6 +215,11 @@ case "$BOOT" in
     disk)   ARGS=(-k "$IMAGE" -d disk.img) ;;
     alpine) ARGS=(-k "$IMAGE" -d alpine.img); [ "$MEM" -lt 256 ] && MEM=256 ;;
     *)      ARGS=(-k "$IMAGE" -i rootfs.cpio) ;;
+esac
+case "$BOOT" in
+    alpine) echo "    (Alpine: your files are kept, and 'apk add <package>' works)" ;;
+    disk)   echo "    (disk.img: your files are kept; no package manager)" ;;
+    *)      echo "    (initramfs: changes are LOST at poweroff -- see ./run.sh --help)" ;;
 esac
 [ "$CONFIG" = defconfig ] && [ "$MEM" -lt 256 ] && MEM=256
 if [ -n "$FWD" ]; then

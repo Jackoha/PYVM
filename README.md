@@ -48,10 +48,36 @@ The device tree is generated in Python at boot (no `dtc` needed). Linux sees:
 ```
 
 That is all: it downloads and verifies Linux 6.1.74, builds the kernel, fetches
-busybox, creates the root filesystems and boots, skipping any step whose output
-already exists. Options: `--disk` (boot from the ext4 disk), `--defconfig`
-(stock kernel config), `--rebuild`, `--build-only`, `--mem N`, `--net SPEC`,
-`--hostfwd SPEC` (forward a host port into the guest), `-- <pyvm args>`.
+busybox, builds the root filesystems and boots, skipping any step whose output
+already exists.
+
+**The default root is Alpine Linux on an ext4 disk**, which is the combination
+that makes the VM usable rather than just bootable:
+
+- what you do in it is **still there next time** -- an initramfs root is RAM and
+  is gone at poweroff;
+- it has a **package manager**, so `apk add <package>` works in the guest (and
+  `make apk PKG=...` installs from the host in seconds instead of minutes --
+  [see below](#install-from-the-host-not-inside-the-guest)).
+
+It costs about 30 MiB downloaded once, and `./run.sh` falls back to the busybox
+initramfs with a warning if it cannot build the image (no network, no
+`mke2fs`). Other roots stay one flag away:
+
+```sh
+./run.sh                   # Alpine on disk: files kept, apk works  (the default)
+./run.sh --initrd          # busybox initramfs: nothing kept, no apk (the old default)
+./run.sh --disk            # busybox on disk.img: files kept, no apk
+```
+
+Other options: `--defconfig` (stock kernel config), `--rebuild`,
+`--build-only`, `--mem N`, `--net SPEC`, `--hostfwd SPEC` (forward a host port
+into the guest), `-- <pyvm args>`.
+
+If you fetched a kernel with [`g` in the boot menu](#choosing-a-linux-version-and-fetching-it)
+or `make get-kernel`, it is named after its version (`Image-6.6.162`), and
+`./run.sh` and `make run` boot the newest image they find rather than building
+another kernel from source.
 
 The guest comes up with a working network ([below](#networking)): it asks pyvm's
 built-in DHCP server for an address, so `ping`, `wget` and `nslookup` work in the
@@ -75,7 +101,8 @@ python3 -m pyvm -k Image -d disk.img           # or: ext4 root on /dev/vda
 python3 -m pyvm -k Image -i rootfs.cpio --net user,hostfwd=tcp::8080-:80
 ```
 
-Or use `make busybox rootfs`, `make kernel`, `make run`.
+Or use `make busybox rootfs`, `make kernel`, `make run` (Alpine, the default
+root) / `make run-initrd` (busybox initramfs) / `make run-disk`.
 
 The repository holds source only. The Linux tarball, `Image`, `busybox.static`,
 `rootfs.cpio` and `disk.img` are downloaded or built on demand and are listed in
@@ -307,18 +334,22 @@ that we have not pinned it down.
 
 ## Keeping your files
 
-pyvm can boot two different roots, and they behave very differently:
+pyvm can boot three different roots, and they behave very differently:
 
 | | | |
 |---|---|---|
-| `./run.sh` | `rootfs.cpio` as an **initramfs** | lives in RAM — **everything you write is gone at poweroff** |
-| `./run.sh --disk` | `disk.img`, a 64 MiB ext4 image | a real file on the host — **your changes are still there next boot** |
+| `./run.sh` | `alpine.img`, a 512 MiB ext4 image | a real file on the host — **your changes are still there next boot**, and it has `apk` |
+| `./run.sh --disk` | `disk.img`, a 64 MiB ext4 image | the same, but busybox only — no package manager |
+| `./run.sh --initrd` | `rootfs.cpio` as an **initramfs** | lives in RAM — **everything you write is gone at poweroff** |
 
-So if you want the VM to remember what you did, boot with the disk:
+**This is why a disk is the default.** The initramfs is still there behind
+`--initrd` when you want a boot that leaves nothing behind (it needs no image
+built, and it is the fastest to boot), but a VM that forgets everything is a
+poor first impression, so you have to ask for it:
 
 ```sh
-./run.sh --disk            # or: make run-disk
-                           # or: python3 -m pyvm -k Image -d disk.img
+./run.sh                   # or: make run        or: python3 -m pyvm -k Image -d alpine.img
+./run.sh --initrd          # or: make run-initrd or: python3 -m pyvm -k Image -i rootfs.cpio
 ```
 
 The guest says which one it got, right under the welcome banner:
@@ -327,6 +358,8 @@ The guest says which one it got, right under the welcome banner:
 Storage: /dev/root - changes are saved
 Storage: initramfs (RAM) - changes are LOST at poweroff; boot with --disk to keep them
 ```
+
+(The second line only appears if you asked for `--initrd`.)
 
 (`/proc/mounts` calls a `root=`-mounted device `/dev/root`; it is `/dev/vda`,
 the disk image.)
