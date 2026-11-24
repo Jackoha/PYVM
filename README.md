@@ -56,8 +56,10 @@ that makes the VM usable rather than just bootable:
 
 - what you do in it is **still there next time** -- an initramfs root is RAM and
   is gone at poweroff;
-- it has a **package manager**, so `apk add <package>` works in the guest (and
-  `make apk PKG=...` installs from the host in seconds instead of minutes --
+- it comes with a **full userland** -- `curl`, CA certificates, a real `/etc` --
+  rather than one busybox binary, so `apk add <package>` lands in a system that
+  already works the way packages expect (`make apk PKG=...` can also install
+  from the host in seconds instead of minutes --
   [see below](#install-from-the-host-not-inside-the-guest)).
 
 It costs about 30 MiB downloaded once, and `./run.sh` falls back to the busybox
@@ -66,9 +68,15 @@ initramfs with a warning if it cannot build the image (no network, no
 
 ```sh
 ./run.sh                   # Alpine on disk: files kept, apk works  (the default)
-./run.sh --initrd          # busybox initramfs: nothing kept, no apk (the old default)
-./run.sh --disk            # busybox on disk.img: files kept, no apk
+./run.sh --disk            # busybox on disk.img: files kept, apk works
+./run.sh --initrd          # busybox in RAM + disk.img mounted at /persist,
+                           #   which is where apk installs and files are kept
 ```
+
+Every one of them has `apk`: it is baked into each root filesystem pyvm builds
+(see [Installing software](#installing-software-curl-apk-and-friends)), so
+whichever you boot, `apk add <package>` works and what you install is still
+there next time.
 
 Other options: `--defconfig` (stock kernel config), `--rebuild`,
 `--build-only`, `--mem N`, `--net SPEC`, `--hostfwd SPEC` (forward a host port
@@ -340,12 +348,12 @@ pyvm can boot three different roots, and they behave very differently:
 |---|---|---|
 | `./run.sh` | `alpine.img`, a 512 MiB ext4 image | a real file on the host — **your changes are still there next boot**, and it has `apk` |
 | `./run.sh --disk` | `disk.img`, a 64 MiB ext4 image | the same, but busybox only — no package manager |
-| `./run.sh --initrd` | `rootfs.cpio` as an **initramfs** | lives in RAM — **everything you write is gone at poweroff** |
+| `./run.sh --initrd` | `rootfs.cpio` as an **initramfs**, with `disk.img` attached | `/` is RAM — **what you write there is gone at poweroff** — but `/persist` is the disk and is kept, and that is where `apk` installs |
 
 **This is why a disk is the default.** The initramfs is still there behind
-`--initrd` when you want a boot that leaves nothing behind (it needs no image
-built, and it is the fastest to boot), but a VM that forgets everything is a
-poor first impression, so you have to ask for it:
+`--initrd` -- it is the fastest to boot, and a root in RAM is a clean slate
+every time -- but a root that forgets everything is a poor default, so you have
+to ask for it:
 
 ```sh
 ./run.sh                   # or: make run        or: python3 -m pyvm -k Image -d alpine.img
@@ -359,7 +367,8 @@ Storage: /dev/root - changes are saved
 Storage: initramfs (RAM) - changes are LOST at poweroff; boot with --disk to keep them
 ```
 
-(The second line only appears if you asked for `--initrd`.)
+(The second line only appears if you asked for `--initrd`, and it goes on to
+name `/persist` when a disk came along to be mounted there.)
 
 (`/proc/mounts` calls a `root=`-mounted device `/dev/root`; it is `/dev/vda`,
 the disk image.)
@@ -395,10 +404,12 @@ it has just created, whose journal is still empty.
 
 ## Installing software: `curl`, `apk` and friends
 
-The busybox root filesystem is deliberately tiny: one static binary, no compiler,
-no package manager, and `curl: not found` (busybox provides `wget` instead).
-When you want real programs, boot the **Alpine Linux** image instead. It is the
-same kernel and the same VM, just a userland with a package manager:
+Every root filesystem pyvm builds has Alpine's `apk` in it, so `apk add
+<package>` works in all three ([how, below](#apk-on-the-busybox-roots)). The
+busybox roots are still deliberately tiny otherwise -- one static binary, no
+compiler, and `curl: not found` (busybox provides `wget` instead) -- so when you
+want a userland that behaves the way packages expect, boot the **Alpine Linux**
+image. It is the same kernel and the same VM, with a real distribution on it:
 
 ```sh
 ./run.sh --alpine          # builds alpine.img the first time, then boots it
@@ -469,6 +480,109 @@ while the guest is still doing the maths, and curl then reporting
 `Send failure: Broken pipe`. Against a more patient server the same request
 succeeds. If you hit it, `-k` skips verification, `--cacert` with a trimmed
 bundle cuts the parsing cost, and plain HTTP is unaffected.
+
+### `apk` on the busybox roots
+
+Alpine's package manager is not only in the Alpine image: `tools/get_apk.py`
+fetches a statically linked `apk` and Alpine's signing keys, and `mkrootfs.py`
+bakes them into every root filesystem it builds. Three pieces go in:
+
+| in the image | what it is for |
+|---|---|
+| `/sbin/apk.static` | the package manager itself, static so it runs in a root with no libraries yet |
+| `/etc/apk/keys/*.rsa.pub` | the 17 RSA keys every index and package is verified against |
+| `/usr/bin/apk` | a wrapper that decides **where** to install, then calls `apk.static` |
+
+The wrapper exists because where an install should go depends on how you booted,
+and getting that wrong means losing it:
+
+```sh
+# root on a disk (--disk, --alpine): the root already persists, so apk
+# installs into / the way it normally would.
+# root in RAM (--initrd): apk installs into /persist instead.
+```
+
+`/persist` is the disk image that `/init` mounts when the root is an initramfs
+and a disk was attached (`-i rootfs.cpio -d disk.img`, which `./run.sh --initrd`
+and `make run-initrd` do for you). Two more things make a program installed
+there actually runnable, both done by `/init`:
+
+- **`/lib/ld-musl-riscv64.so.1` is symlinked into `/persist`.** A musl binary
+  names its loader by absolute path, so without this an installed program
+  cannot start at all -- the kernel has nothing to hand it to.
+- **`PATH` gains `/persist/{usr/,}{s,}bin`, and `LD_LIBRARY_PATH` is set** to
+  `/persist/lib:/persist/usr/lib`, so the program is found by name and finds its
+  own shared libraries.
+
+Because `apk` installs into the mounted disk and not into RAM, what you install
+from the initramfs boot is still there after a poweroff -- and since `disk.img`
+is also what `./run.sh --disk` boots, it is a real root filesystem by then:
+boot it directly and the packages are simply in `/usr/bin`.
+
+#### The repositories are http, on purpose
+
+`/etc/apk/repositories` points at `http://dl-cdn.alpinelinux.org`, not https.
+That is not a shortcut around security: apk verifies every index and every
+`.apk` against the keys above, so what makes a download trustworthy is its
+signature, and the signature does not care how the bytes arrived. What https
+would add here is a TLS handshake and certificate verification, which this
+emulator does
+[extremely slowly](#https-works-but-verifying-a-certificate-is-slow) -- tens of
+seconds per connection. Alpine's own tooling has always verified packages this
+way; see `/usr/bin/apk` in the guest, which says the same thing.
+
+#### What it costs
+
+`apk.static` is 3.0 MiB, which the initramfs has to carry and the kernel has to
+unpack on every boot. Measured with `tests/boot_phases.py` (RV64GC, 128 MiB,
+the same kernel, two runs each, to the shell prompt):
+
+| | `rootfs.cpio` | instructions to a prompt |
+|---|---|---|
+| without apk | 1.0 MiB | 47.3 M |
+| with apk | 4.1 MiB | 51.1 M (**+8%**) |
+
+Nearly all of it is the unpacking itself: the `initrd unpacked` landmark moves
+from 28.5 M to 36.9 M. A disk root pays none of this -- the image is read from
+as it is used -- and `--no-apk` builds the small initramfs back if you want it.
+
+Installing is not instant either, but it is usable: `apk add htop` (which pulls
+in musl, `ncurses-terminfo-base` and `libncursesw` too) took **46 s** in the
+guest with the C core, including fetching both package indexes.
+
+#### What it costs
+
+`apk.static` is 3.0 MiB, which the initramfs has to carry and the kernel has to
+unpack on every boot. Measured with `tests/boot_phases.py` (RV64GC, 128 MiB,
+the same kernel, two runs each, to the shell prompt):
+
+| | `rootfs.cpio` | instructions to a prompt |
+|---|---|---|
+| without apk | 1.0 MiB | 47.3 M |
+| with apk | 4.1 MiB | 51.1 M (**+8%**) |
+
+Nearly all of it is the unpacking: the `initrd unpacked` landmark moves from
+28.5 M to 36.9 M. A disk root pays none of it -- the image is read as it is
+used -- and `mkrootfs.py --no-apk` builds the small initramfs back.
+
+Installing is not instant either, but it is usable: `apk add htop`, which pulls
+in musl, `ncurses-terminfo-base` and `libncursesw` as well, took **46 s** in the
+guest with the C core, including fetching both package indexes.
+
+#### What this does not give you
+
+An install into `/persist` is reached through `PATH` and `LD_LIBRARY_PATH`, so
+it is not quite the same as having the package in `/`:
+
+- a program that looks for its own files under an absolute path such as
+  `/usr/share/...` will not find them -- they are under `/persist/usr/share`;
+- config a package drops in `/etc` lands in `/persist/etc`, where nothing else
+  reads it;
+- post-install scripts that expect to configure a system have nothing to
+  configure.
+
+For anything beyond "I want this tool at the prompt", boot a root that is a
+disk (`--disk`, or Alpine) and let apk install into `/` normally.
 
 ### Install from the host, not inside the guest
 
@@ -906,6 +1020,11 @@ python3 tests/test_launcher.py
 # busybox's applet table: that mkrootfs can still read it out of the binary,
 # that it refuses to guess, and that the links land in the image
 python3 tests/test_applets.py
+
+# apk in the guest: that it, its keys and the repository list are baked in, and
+# that the wrapper installs into / on a disk root but into the mounted /persist
+# on an initramfs root -- getting that wrong loses the install at poweroff
+python3 tests/test_apk.py           # 13/13 pass, offline
 
 # where a boot spends its instructions (use this to check an optimisation)
 python3 tests/boot_phases.py --kernel Image --initrd rootfs.cpio --repeat 2

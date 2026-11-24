@@ -3,9 +3,10 @@
 #
 #   ./run.sh                  build what is missing, boot Alpine (alpine.img):
 #                             your files are kept, and apk installs software
-#   ./run.sh --initrd         boot the busybox initramfs instead: nothing is
-#                             built but the kernel, and nothing is kept either
-#   ./run.sh --disk           boot busybox on disk.img (ext4): files kept, no apk
+#   ./run.sh --initrd         boot the busybox initramfs instead; disk.img is
+#                             attached as /persist, so apk and your own files
+#                             have somewhere that outlasts the poweroff
+#   ./run.sh --disk           boot busybox on disk.img (ext4): files kept, has apk
 #   ./run.sh --alpine         the default, named explicitly
 #   ./run.sh --defconfig      use a stock-defconfig kernel (Image-defconfig) instead
 #   ./run.sh --rebuild        rebuild the kernel even if an Image already exists
@@ -20,7 +21,9 @@
 #   1. linux-6.1.74/      download from kernel.org, verify sha256, extract
 #   2. Image              build the kernel (tools/build_linux.sh, applies linux/patches)
 #   3. busybox.static     download a static riscv64 busybox (Alpine)
-#   4. rootfs.cpio        initramfs  (disk.img is only created if missing, never overwritten)
+#   3b. apk.static        download Alpine's static apk + its signing keys
+#   4. rootfs.cpio        initramfs, with apk baked in  (disk.img is only
+#                         created if missing, never overwritten)
 #   4b. alpine.img        Alpine with apk and curl, ~30 MiB downloaded (default root)
 #   5. boot               python3 -m pyvm ...
 #
@@ -162,8 +165,24 @@ else
     step "Busybox: busybox.static (present)"
 fi
 
+# ------------------------------------------------------------------- 3b. apk
+# Alpine's package manager, statically linked, plus the keys it verifies
+# downloads with.  mkrootfs bakes both into every root filesystem it builds,
+# which is what makes `apk add` work in the guest whichever root you boot.
+if [ ! -f apk.static ] || [ ! -d apk-keys ]; then
+    step "Fetching apk.static and Alpine's signing keys"
+    if ! "$PYTHON" tools/get_apk.py -o apk.static --keys apk-keys; then
+        rm -f apk.static
+        printf '\033[1;33mwarning:\033[0m could not fetch apk; the guest will boot without it\n' >&2
+    fi
+else
+    step "apk: apk.static (present)"
+fi
+
 # ---------------------------------------------------------------- 4. root filesystems
-if [ ! -f rootfs.cpio ] || [ busybox.static -nt rootfs.cpio ] || [ tools/mkrootfs.py -nt rootfs.cpio ]; then
+if [ ! -f rootfs.cpio ] || [ busybox.static -nt rootfs.cpio ] \
+        || [ tools/mkrootfs.py -nt rootfs.cpio ] \
+        || { [ -f apk.static ] && [ apk.static -nt rootfs.cpio ]; }; then
     step "Building initramfs rootfs.cpio"
     "$PYTHON" tools/mkrootfs.py --busybox busybox.static --cpio rootfs.cpio
 else
@@ -214,12 +233,14 @@ fi
 case "$BOOT" in
     disk)   ARGS=(-k "$IMAGE" -d disk.img) ;;
     alpine) ARGS=(-k "$IMAGE" -d alpine.img); [ "$MEM" -lt 256 ] && MEM=256 ;;
-    *)      ARGS=(-k "$IMAGE" -i rootfs.cpio) ;;
+    # The initramfs root is RAM, so attach the disk alongside it: /init mounts
+    # it at /persist, which is where apk installs and where files survive.
+    *)      ARGS=(-k "$IMAGE" -i rootfs.cpio -d disk.img) ;;
 esac
 case "$BOOT" in
     alpine) echo "    (Alpine: your files are kept, and 'apk add <package>' works)" ;;
-    disk)   echo "    (disk.img: your files are kept; no package manager)" ;;
-    *)      echo "    (initramfs: changes are LOST at poweroff -- see ./run.sh --help)" ;;
+    disk)   echo "    (disk.img: your files are kept, and 'apk add <package>' works)" ;;
+    *)      echo "    (initramfs: / is RAM, but /persist is disk.img -- apk installs there)" ;;
 esac
 [ "$CONFIG" = defconfig ] && [ "$MEM" -lt 256 ] && MEM=256
 if [ -n "$FWD" ]; then

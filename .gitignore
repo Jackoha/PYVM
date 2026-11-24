@@ -8,6 +8,8 @@
 /Image
 /Image-*
 /busybox.static
+/apk.static
+/apk-keys/
 /rootfs.cpio
 /rootfs.cpio.gz
 /disk.img

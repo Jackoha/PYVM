@@ -2,13 +2,14 @@
 # just `python -m pyvm`.
 #
 #   make busybox                      download a static riscv64 busybox
+#   make apk-static                   download Alpine's static apk + its keys
 #   make rootfs                       build rootfs.cpio (initramfs) and disk.img (ext4)
 #   make kernel LINUX=../linux-6.1.74 build Image from your Linux source tree
 #                                     (KERNEL_OUT=Image-mine names it otherwise)
 #   make kernels                      list the Linux versions kernel.org offers
 #   make get-kernel VER=6.6.162       download that version -> Image-6.6.162
 #   make run                          boot Alpine: files kept, apk works (default)
-#   make run-initrd                   boot the busybox initramfs: nothing is kept
+#   make run-initrd                   boot the initramfs + disk.img as /persist
 #   make run-disk                     boot busybox on disk.img: files kept, no apk
 #   make alpine                       build alpine.img (Alpine Linux: apk, curl)
 #   make apk PKG="htop jq"            install packages into alpine.img from the HOST
@@ -19,6 +20,7 @@
 #   make test-slirp                   test the network stack alone (no kernel needed)
 #   make test-persist                 check the disk keeps files across a reboot
 #   make test-applets                 check busybox's applet table can be read
+#   make test-apk                     check the guest's apk installs where it lasts
 #   make test-jit                     compiled code agrees with the interpreter (no kernel needed)
 #   make boot-phases                  where a boot spends its instructions
 
@@ -38,23 +40,29 @@ NET     ?= user
 # must still win, so only the built-in default is raised.
 ALPINE_MEM = $(if $(filter command line,$(origin MEM)),$(MEM),256)
 
-.PHONY: busybox rootfs kernel kernels get-kernel alpine apk \
+.PHONY: busybox apk-static rootfs kernel kernels get-kernel alpine apk \
 	run run-initrd run-disk run-alpine \
-	test test-net test-slirp test-persist test-launcher test-applets test-jit boot-phases
+	test test-net test-slirp test-persist test-launcher test-applets test-apk test-jit boot-phases
 
 busybox: busybox.static
 busybox.static:
 	$(PYTHON) tools/get_busybox.py -o $@
 
+# Alpine's package manager and the keys it checks downloads against; mkrootfs
+# bakes them into every root filesystem, so `apk add` works in the guest.
+apk-static: apk.static
+apk.static:
+	$(PYTHON) tools/get_apk.py -o $@ --keys apk-keys
+
 rootfs: rootfs.cpio disk.img
-rootfs.cpio: busybox.static tools/mkrootfs.py
+rootfs.cpio: busybox.static apk.static tools/mkrootfs.py
 	$(PYTHON) tools/mkrootfs.py --busybox busybox.static --cpio rootfs.cpio
 
 # disk.img holds whatever the guest wrote, so it is built once and then left
 # alone -- delete it yourself to start over.  (run.sh has always done this;
 # the rule above used to build both, which meant touching tools/mkrootfs.py
 # was enough to make `make run` overwrite the disk and lose the guest's files.)
-disk.img:
+disk.img: | busybox.static apk.static
 	$(PYTHON) tools/mkrootfs.py --busybox busybox.static --ext4 $@ --size 64
 
 kernel:
@@ -91,8 +99,10 @@ apk: alpine.img
 run run-alpine: $(IMAGE) alpine.img
 	$(PYTHON) -m pyvm -k $(IMAGE) -d alpine.img -m $(ALPINE_MEM) --net $(NET)
 
-run-initrd: $(IMAGE) rootfs.cpio
-	$(PYTHON) -m pyvm -k $(IMAGE) -i rootfs.cpio -m $(MEM) --net $(NET)
+# The initramfs root is RAM; disk.img rides along as /persist so that apk
+# installs, and anything else written there, outlast the poweroff.
+run-initrd: $(IMAGE) rootfs.cpio disk.img
+	$(PYTHON) -m pyvm -k $(IMAGE) -i rootfs.cpio -d disk.img -m $(MEM) --net $(NET)
 
 run-disk: $(IMAGE) disk.img
 	$(PYTHON) -m pyvm -k $(IMAGE) -d disk.img -m $(MEM) --net $(NET)
@@ -114,6 +124,9 @@ test-launcher:
 
 test-applets:
 	$(PYTHON) tests/test_applets.py
+
+test-apk:
+	$(PYTHON) tests/test_apk.py
 
 test-jit:
 	$(PYTHON) tests/test_jit.py
