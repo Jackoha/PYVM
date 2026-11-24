@@ -211,6 +211,7 @@ pyvm  --  RISC-V RV64GC virtual machine in Python
 
  Kernel              Image                  Linux 6.1.74 #3 Oct  5, 4M
  Root filesystem     alpine.img             Alpine 3.20.10, ext4 disk, 512M  --  disk: ...
+ /persist disk       disk.img               not used: the root is a disk already, ...
  Memory              256 MiB                256 MiB of guest RAM
  Network             user                   NAT gateway in Python, no privileges needed
  Disk read-only      off
@@ -229,6 +230,22 @@ one is: the **Linux version and build date** read out of every kernel image, and
 the **distribution** read out of every disk image, so picking a version is a
 matter of arrowing through them. The line above the keys is the command the menu
 stands for, so the flags stay discoverable rather than being hidden behind a UI.
+
+The **`/persist` disk** row is what makes `apk` work when you pick an initramfs
+root. An initramfs is RAM, so there is nowhere for a package to go; choosing a
+disk here attaches it alongside, `/init` mounts it at `/persist`, and apk
+installs there ([details](#apk-on-the-busybox-roots)). The row explains itself
+as you move the root selection:
+
+```
+ Root filesystem  rootfs.cpio   /persist disk  disk.img   disk.img at /persist: apk installs there, and it is kept
+ Root filesystem  rootfs.cpio   /persist disk  (none)     nothing attached: no apk, and what you write is lost
+ Root filesystem  alpine.img    /persist disk  disk.img   not used: the root is a disk already, so apk installs into /
+```
+
+It defaults to `disk.img` rather than `alpine.img` -- the same disk
+`./run.sh --initrd` attaches -- and a disk root ignores the row entirely, so you
+never end up with two disks fighting over `/dev/vda`.
 
 Choices are remembered in `.pyvm-launcher.json`, along with the probe results so
 the menu opens instantly next time. Arguments given with `--menu` still win, so

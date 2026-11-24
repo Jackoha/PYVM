@@ -9,6 +9,7 @@ produces.
 """
 
 import argparse
+import contextlib
 import os
 import sys
 
@@ -121,9 +122,13 @@ def t_keys(cfg):
     menu = fresh_menu(cfg)
     mem = menu.by_key['mem']
     before = mem.value
-    win = FakeWin(keys=[curses.KEY_DOWN, curses.KEY_DOWN, curses.KEY_RIGHT, ord('q')])
+    # walk down to the Memory row by where it actually is, so adding a field
+    # above it changes nothing here
+    row = [f.key for f in menu.fields].index('mem')
+    win = FakeWin(keys=[curses.KEY_DOWN] * row + [curses.KEY_RIGHT, ord('q')])
     assert launcher._loop(win, menu) is None, 'q should cancel'
-    assert menu.cursor == 2, 'cursor at %d, expected the Memory row' % menu.cursor
+    assert menu.cursor == row, 'cursor at %d, expected the Memory row (%d)' % (
+        menu.cursor, row)
     assert mem.value != before, 'right arrow did not change the value'
     if VERBOSE:
         print('   memory %s -> %s' % (before, mem.value))
@@ -216,6 +221,102 @@ def t_default_root(cfg):
             launcher.discover, launcher.Probe.describe = real_discover, real_describe
     finally:
         shutil.rmtree(root, ignore_errors=True)
+
+
+@contextlib.contextmanager
+def fake_roots(cfg, roots):
+    """A menu in a temp directory whose discovered roots are exactly `roots`."""
+    import shutil
+    import tempfile
+    d = tempfile.mkdtemp(prefix='pyvm-test-')
+    try:
+        kernel = fake_image(d)
+        paths = {}
+        for name, kind in roots:
+            path = os.path.join(d, name)
+            open(path, 'wb').close()
+            paths[name] = path
+        found = [(paths[n], k) for n, k in roots]
+        real_discover, real_describe = launcher.discover, launcher.Probe.describe
+        launcher.discover = lambda r=d: ([kernel], found)
+        launcher.Probe.describe = lambda self, path, kernel=False: (
+            'Linux 9.9.9, 1M' if kernel else
+            'initramfs (cpio), 4M' if path.endswith('.cpio') else
+            'Alpine 3.20.10, ext4 disk, 512M' if 'alpine' in path else
+            'busybox, ext4 disk, 64M')
+        try:
+            yield launcher.Menu(d, probe=launcher.Probe(d, path=cfg)), paths
+        finally:
+            launcher.discover, launcher.Probe.describe = real_discover, real_describe
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def select(menu, key, match):
+    """Move a Pick to the first option whose value mentions `match`."""
+    f = menu.by_key[key]
+    for i, (v, _) in enumerate(f.options):
+        text = v[0] if isinstance(v, tuple) else v
+        if isinstance(text, str) and match in text:
+            f.index = i
+            return v
+    raise AssertionError('no %s option matching %r' % (key, match))
+
+
+THREE_ROOTS = [('rootfs.cpio', 'initrd'), ('disk.img', 'disk'), ('alpine.img', 'disk')]
+
+
+@test('an initramfs root gets a disk attached, so apk has somewhere to install')
+def t_persist_attached(cfg):
+    with fake_roots(cfg, THREE_ROOTS) as (menu, paths):
+        select(menu, 'root', 'rootfs.cpio')
+        argv = menu.argv()
+        assert '-i' in argv and paths['rootfs.cpio'] in argv, argv
+        assert '-d' in argv, 'nothing attached for /persist: %s' % argv
+        assert paths['disk.img'] in argv, 'attached the wrong disk: %s' % argv
+        detail = menu.by_key['persist'].detail(menu)
+        assert 'apk' in detail and 'persist' in detail, detail
+        if VERBOSE:
+            print('   %s' % ' '.join(argv))
+
+
+@test('disk.img is preferred over alpine.img for /persist')
+def t_persist_default(cfg):
+    with fake_roots(cfg, [('rootfs.cpio', 'initrd'),
+                          ('alpine.img', 'disk'), ('disk.img', 'disk')]) as (menu, paths):
+        assert menu.by_key['persist'].value == paths['disk.img'], \
+            'defaulted to %r' % menu.by_key['persist'].value
+
+
+@test('a disk root ignores the /persist field, and the row says so')
+def t_persist_unused(cfg):
+    with fake_roots(cfg, THREE_ROOTS) as (menu, paths):
+        select(menu, 'root', 'alpine.img')
+        argv = menu.argv()
+        assert argv.count('-d') == 1, 'two disks attached: %s' % argv
+        assert paths['alpine.img'] in argv and paths['disk.img'] not in argv, argv
+        assert 'not used' in menu.by_key['persist'].detail(menu)
+
+
+@test('attaching no disk is allowed, and the row warns what that costs')
+def t_persist_none(cfg):
+    with fake_roots(cfg, THREE_ROOTS) as (menu, paths):
+        select(menu, 'root', 'rootfs.cpio')
+        menu.by_key['persist'].load(None)
+        argv = menu.argv()
+        assert '-d' not in argv, 'a disk was attached anyway: %s' % argv
+        detail = menu.by_key['persist'].detail(menu)
+        assert 'no apk' in detail and 'lost' in detail, detail
+        # it still boots: an initramfs root needs no disk
+        assert not menu.problems(), menu.problems()
+
+
+@test('read-only applies to the disk attached for /persist')
+def t_persist_readonly(cfg):
+    with fake_roots(cfg, THREE_ROOTS) as (menu, paths):
+        select(menu, 'root', 'rootfs.cpio')
+        menu.by_key['disk_ro'].value = True
+        assert '--disk-ro' in menu.argv(), menu.argv()
 
 
 @test('a bad instruction limit is refused before booting')

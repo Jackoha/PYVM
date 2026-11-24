@@ -456,6 +456,25 @@ class Line(Field):
 KEYS = ' ↑↓ move   ←→ change   enter boot   e edit   g get kernel   s save   q quit '
 
 
+class PersistPick(Pick):
+    """The disk to attach when the root filesystem is an initramfs.
+
+    An initramfs root is RAM: nothing written to it outlasts the poweroff, and
+    apk refuses to install into it for that reason.  Attaching a disk fixes
+    both -- /init mounts it at /persist and apk installs there -- which is what
+    `./run.sh --initrd` does.  When the root is already a disk this field has
+    nothing to do, and says so rather than disappearing."""
+
+    def detail(self, menu):
+        root = menu.by_key['root'].value
+        if root and root[1] == 'disk':
+            return 'not used: the root is a disk already, so apk installs into /'
+        if self.value is None:
+            return 'nothing attached: no apk, and what you write is lost'
+        return '%s at /persist: apk installs there, and it is kept' \
+            % os.path.basename(self.value)
+
+
 def root_rank(description, kind):
     """How good a default a root filesystem is; lower wins.
 
@@ -488,11 +507,22 @@ class Menu:
         # start on the most useful root found rather than the first one: one
         # that keeps the guest's files, and that has a package manager
         default_root = min(ranks)[1] if ranks else 0
+        # A disk to attach alongside an initramfs root, so that boot has
+        # somewhere apk can install to.  disk.img first when it is there: it is
+        # the one run.sh attaches, and the plain busybox disk is the obvious
+        # scratch space, where alpine.img is a whole distribution.
+        disks = [p for p, kind in roots if kind == 'disk']
+        disks.sort(key=lambda p: (os.path.basename(p) != 'disk.img', p))
+        popts = [(p, self.probe.describe(p)) for p in disks]
+        popts.append((None, 'attach no disk'))
         self.fields = [
             Pick('kernel', 'Kernel', kopts,
                  help='which kernel image to boot -- g fetches another version'),
             Pick('root', 'Root filesystem', ropts, index=default_root,
                  help='initramfs lives in RAM; a disk image keeps your changes'),
+            PersistPick('persist', '/persist disk', popts,
+                        help='attached when the root is an initramfs, so apk has '
+                             'somewhere to install; read-only turns that off'),
             Pick('mem', 'Memory', [(m, '%d MiB of guest RAM' % m) for m in MEM_CHOICES],
                  index=MEM_CHOICES.index(256), help='RAM given to the guest',
                  fmt=lambda m: '%d MiB' % m),
@@ -552,8 +582,15 @@ class Menu:
         root = g('root').value
         if root:
             path, kind = root
-            out += (['-i', path] if kind == 'initrd' else ['-d', path])
-            if kind == 'disk' and g('disk_ro').value:
+            if kind == 'initrd':
+                out += ['-i', path]
+                # an initramfs root leaves the disk free, so hand it to the
+                # guest as /persist (see PersistPick)
+                if g('persist').value:
+                    out += ['-d', g('persist').value]
+            else:
+                out += ['-d', path]
+            if '-d' in out and g('disk_ro').value:
                 out.append('--disk-ro')
         out += ['-m', str(g('mem').value)]
         out += ['--net', g('net').value]
