@@ -11,7 +11,8 @@ Where those frames come from and go to is the backend's business (`pyvm/net/`).
 import collections
 import struct
 
-from .virtio import VirtioMMIO, VIRTIO_F_VERSION_1, S_DRIVER_OK
+from .virtio import (INT_VRING, VirtioError, VirtioMMIO, VIRTIO_F_VERSION_1,
+                     S_DRIVER_OK)
 
 VIRTIO_NET_F_MTU = 1 << 3
 VIRTIO_NET_F_MAC = 1 << 5
@@ -68,8 +69,18 @@ class VirtioNet(VirtioMMIO):
     def handle(self, qi, descs):
         if qi != TX:
             return 0
-        data = b''.join(bytes(self._rd(a, n)) for a, n, w in descs if not w)
         hdr = len(self.hdr)
+        limit = hdr + self.mtu + 18
+        parts, total = [], 0
+        for a, n, writable in descs:
+            if writable:
+                continue
+            total += n
+            if total > limit:
+                self.tx_dropped += 1
+                return 0
+            parts.append(bytes(self._rd(a, n)))
+        data = b''.join(parts)
         if len(data) > hdr:
             f = data[hdr:]
             self.tx_packets += 1
@@ -116,16 +127,29 @@ class VirtioNet(VirtioMMIO):
         hdr = self.hdr
         delivered, used = 0, False
         while self.pending:
-            head = self.next_head(q)
+            try:
+                head = self.next_head(q)
+            except VirtioError:
+                break
             if head is None:
                 break
             data = hdr + self.pending.popleft()
             n = 0
-            for addr, length, writable in self.chain(q, head):
+            try:
+                descs = self.chain(q, head)
+            except VirtioError:
+                self.rx_dropped += 1
+                try:
+                    self.push_used(q, head, 0)
+                    used = True
+                except VirtioError:
+                    break
+                continue
+            for addr, length, writable in descs:
                 if not writable or n >= len(data):
                     continue
                 chunk = data[n:n + length]
-                self.m.phys_write(addr, chunk)
+                self._wr(addr, chunk)
                 n += len(chunk)
             if n < len(data):
                 self.rx_dropped += 1        # buffer too small: the driver discards it
@@ -133,10 +157,17 @@ class VirtioNet(VirtioMMIO):
             else:
                 self.rx_packets += 1
                 delivered += 1
-            self.push_used(q, head, n)
+            try:
+                self.push_used(q, head, n)
+            except VirtioError:
+                break
             used = True
         if used:
-            self.notify(q)
+            try:
+                self.notify(q)
+            except VirtioError:
+                self.int_status |= INT_VRING
+                self.m.plic.set_irq(self.irq, True)
         return delivered
 
     def stats(self):

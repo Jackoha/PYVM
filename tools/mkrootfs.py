@@ -23,6 +23,7 @@ import argparse
 import glob
 import gzip
 import os
+import posixpath
 import re
 import shutil
 import stat
@@ -349,17 +350,33 @@ class DirWriter:
     def __init__(self, root):
         self.root = root
 
-    def _p(self, name):
-        return os.path.join(self.root, name.lstrip('/'))
+    def _p(self, name, follow=False):
+        # The interface uses guest-absolute names, but parent components in the
+        # host staging tree must never redirect a write through a symlink.
+        rel = posixpath.normpath(name.lstrip('/'))
+        if rel in ('', '.', '..') or rel.startswith('../'):
+            raise ValueError('unsafe root filesystem path %r' % name)
+        root = os.path.realpath(self.root)
+        path = os.path.join(root, *rel.split('/'))
+        check = os.path.realpath(path if follow else os.path.dirname(path))
+        if os.path.commonpath((root, check)) != root:
+            raise ValueError('root filesystem path escapes through a symlink: %r' % name)
+        return path
 
     def dir(self, name, perm=0o755):
-        os.makedirs(self._p(name), exist_ok=True)
-        os.chmod(self._p(name), perm)
+        path = self._p(name)
+        if os.path.islink(path):
+            os.remove(path)
+        os.makedirs(path, exist_ok=True)
+        os.chmod(path, perm)
 
     def file(self, name, data, perm=0o644):
-        with open(self._p(name), 'wb') as f:
+        path = self._p(name)
+        if os.path.lexists(path):
+            os.remove(path)
+        with open(path, 'wb') as f:
             f.write(data)
-        os.chmod(self._p(name), perm)
+        os.chmod(path, perm)
 
     def symlink(self, name, target):
         if os.path.lexists(self._p(name)):

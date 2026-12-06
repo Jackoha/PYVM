@@ -27,6 +27,7 @@ import collections
 import hashlib
 import io
 import os
+import posixpath
 import re
 import shutil
 import subprocess
@@ -140,18 +141,19 @@ def qemu_user():
 
 def apk_install(tree, names, qemu, scripts=False):
     """Run the guest's apk on the host, against `tree` as its root."""
-    apk = os.path.join(tree, 'sbin/apk')
+    apk = output_path(tree, 'sbin/apk', follow=True)
     if not os.path.exists(apk):
         raise SystemExit('%s has no /sbin/apk to run' % tree)
     # The image resolves DNS through pyvm's virtual server, which does not exist
     # out here, so lend apk the host's resolver for the duration.
-    resolv = os.path.join(tree, 'etc/resolv.conf')
+    resolv = output_path(tree, 'etc/resolv.conf')
     saved = None
-    if os.path.exists(resolv):
+    if os.path.exists(resolv) and not os.path.islink(resolv):
         with open(resolv, 'rb') as f:
             saved = f.read()
     try:
-        shutil.copyfile('/etc/resolv.conf', resolv)
+        with open('/etc/resolv.conf', 'rb') as f:
+            write(tree, 'etc/resolv.conf', f.read())
     except OSError:
         pass
     cmd = [qemu, '-L', tree, apk, '--root', tree, '--no-progress',
@@ -168,8 +170,7 @@ def apk_install(tree, names, qemu, scripts=False):
             sys.stderr.write('    %s\n' % line.rstrip())
     try:
         if saved is not None:
-            with open(resolv, 'wb') as f:
-                f.write(saved)
+            write(tree, 'etc/resolv.conf', saved)
     except OSError:
         pass
     if p.returncode != 0:
@@ -217,19 +218,56 @@ def inside(member, path=None):
     Python's own `tar` filter is too strict here -- it rejects symlinks with
     absolute targets, and a root filesystem is full of legitimate ones such as
     /bin/sh -> /bin/busybox, which resolve inside the guest, not the host."""
-    name = member.name.lstrip('./')
-    if name.startswith('/') or '..' in name.split('/'):
+    raw = member.name
+    name = posixpath.normpath(raw)
+    if raw.startswith('/') or name in ('', '.', '..') or name.startswith('../'):
         return None
+    # Symlink targets use guest-root semantics.  Absolute links are legitimate
+    # in a root filesystem, but relative ones must still resolve inside it.
+    if member.issym():
+        target = member.linkname
+        guest_target = posixpath.normpath(
+            target.lstrip('/') if target.startswith('/')
+            else posixpath.join(posixpath.dirname(name), target))
+        if guest_target == '..' or guest_target.startswith('../'):
+            return None
+    elif member.islnk():
+        target = posixpath.normpath(member.linkname)
+        if member.linkname.startswith('/') or target == '..' or target.startswith('../'):
+            return None
+    if member.isdev() or member.isfifo():
+        return None
+    if path is not None:
+        root = os.path.realpath(path)
+        dest = os.path.join(root, *name.split('/'))
+        # A previous archive member may have installed a symlink.  Refuse any
+        # later member that would make tarfile follow it outside the tree.
+        check = os.path.dirname(dest) if member.issym() else dest
+        try:
+            if os.path.commonpath((root, os.path.realpath(check))) != root:
+                return None
+            if member.islnk():
+                link = os.path.join(root, *posixpath.normpath(member.linkname).split('/'))
+                if os.path.commonpath((root, os.path.realpath(link))) != root:
+                    return None
+        except ValueError:
+            return None
     return member
 
 
 def untar(t, tree, members=None):
     members = list(t.getmembers() if members is None else members)
-    members = [m for m in members if inside(m) is not None]
-    try:
-        t.extractall(tree, members=members, filter=inside)
-    except TypeError:                           # Python < 3.12 has no filters
-        t.extractall(tree, members=members)
+    os.makedirs(tree, exist_ok=True)
+    # Check each member immediately before extracting it: an earlier member may
+    # have created a symlink that changes where a later path resolves.
+    for member in members:
+        if inside(member, tree) is None:
+            continue
+        try:
+            t.extract(member, tree, filter=inside)
+        except TypeError:                       # Python < 3.12 has no filters
+            if inside(member, tree) is not None:
+                t.extract(member, tree)
 
 
 def extract_apk(data, tree):
@@ -287,7 +325,7 @@ def build_tree(tree, a):
     write(tree, 'etc/hosts', HOSTS)
     write(tree, 'etc/resolv.conf', RESOLV)
     for d in ('proc', 'sys', 'dev', 'mnt', 'root'):
-        os.makedirs(os.path.join(tree, d), exist_ok=True)
+        os.makedirs(output_path(tree, d, follow=True), exist_ok=True)
     for extra in a.dir:
         add_tree(DirWriter(tree), extra)
     return pkgs
@@ -349,8 +387,24 @@ def install_into(image, names, a):
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def output_path(tree, path, follow=False):
+    """A staging-tree path whose parents cannot redirect host-side writes."""
+    name = posixpath.normpath(path)
+    if path.startswith('/') or name in ('', '.', '..') or name.startswith('../'):
+        raise SystemExit('unsafe path in root filesystem: %r' % path)
+    root = os.path.realpath(tree)
+    full = os.path.join(root, *name.split('/'))
+    check = os.path.realpath(full if follow else os.path.dirname(full))
+    try:
+        if os.path.commonpath((root, check)) != root:
+            raise SystemExit('path escapes root filesystem through a symlink: %r' % path)
+    except ValueError:
+        raise SystemExit('unsafe path in root filesystem: %r' % path)
+    return full
+
+
 def write(tree, path, data, mode=0o644):
-    full = os.path.join(tree, path)
+    full = output_path(tree, path)
     os.makedirs(os.path.dirname(full), exist_ok=True)
     if os.path.lexists(full):
         os.remove(full)
@@ -360,7 +414,7 @@ def write(tree, path, data, mode=0o644):
 
 
 def link(tree, path, target):
-    full = os.path.join(tree, path)
+    full = output_path(tree, path)
     os.makedirs(os.path.dirname(full), exist_ok=True)
     if os.path.lexists(full):
         os.remove(full)

@@ -17,7 +17,8 @@ import os
 import struct
 import time
 
-from .cpu import CPU, RAM_BASE, M64, STIP, MTIP, S_INTS
+from .cpu import (CPU, RAM_BASE, M64, SSIP, MSIP, STIP, MTIP, SEIP, MEIP,
+                  S_INTS)
 from .devices import (UART16550, PLIC, CLINT, GoldfishRTC, TestDevice,
                       VirtioBlock, VirtioNet)
 from .sbi import SBI
@@ -28,6 +29,12 @@ TIMEBASE = 10_000_000       # timer ticks per second (guest time: 1 tick per ins
 BATCH = 4096                # instructions between device/interrupt polls
 NATIVE_BATCH = 1 << 16      # the same with the C core: ~0.3 ms of guest time
 MB = 1 << 20
+# Interrupts that can arrive while the hart is stalled in WFI from something
+# other than a timer: a device through the PLIC, or a software interrupt.
+IO_WAKE = SEIP | MEIP | MSIP | SSIP
+MAX_ELF_HEADERS = 4096
+MAX_ELF_LOAD_SEGMENTS = 128
+MAX_ELF_SYMBOLS = 65536
 
 TEST_BASE, RTC_BASE, CLINT_BASE = 0x100000, 0x101000, 0x2000000
 PLIC_BASE, UART_BASE = 0xC000000, 0x10000000
@@ -46,7 +53,10 @@ class Machine:
             raise VMError('need at least 16 MiB of RAM')
         self.console = console
         self.ram_size = mem_mb * MB
-        self.ram = mmap.mmap(-1, self.ram_size)
+        try:
+            self.ram = mmap.mmap(-1, self.ram_size)
+        except (OSError, OverflowError, ValueError) as e:
+            raise VMError('cannot allocate %d MiB of guest RAM: %s' % (mem_mb, e))
         self.realtime = realtime
         self.plic = None
         self.cpu = CPU(self)
@@ -83,28 +93,33 @@ class Machine:
     # ------------------------------------------------------------------ bus
     def mmio_read(self, pa, size):
         for base, end, dev in self.mmio:
-            if base <= pa < end:
+            if base <= pa and size > 0 and pa + size <= end:
                 return dev.read(pa - base, size) & ((1 << (8 * size)) - 1)
         return None
 
     def mmio_write(self, pa, size, v):
         for base, end, dev in self.mmio:
-            if base <= pa < end:
+            if base <= pa and size > 0 and pa + size <= end:
                 dev.write(pa - base, size, v)
                 return True
         return False
 
     def phys_read(self, pa, n):
-        o = pa - RAM_BASE
-        if o < 0 or o + n > self.ram_size:
+        if not self.phys_valid(pa, n):
             return None
+        o = pa - RAM_BASE
         return self.ram[o:o + n]
+
+    def phys_valid(self, pa, n):
+        """Whether a DMA range lies wholly in guest RAM, without copying it."""
+        o = pa - RAM_BASE
+        return n >= 0 and o >= 0 and n <= self.ram_size and o <= self.ram_size - n
 
     def phys_write(self, pa, data):
         """DMA-style write into guest RAM (keeps the decoded-code cache coherent)."""
         n = len(data)
         o = pa - RAM_BASE
-        if o < 0 or o + n > self.ram_size:
+        if o < 0 or n > self.ram_size or o > self.ram_size - n:
             return False
         if n:
             self.ram[o:o + n] = data
@@ -221,24 +236,37 @@ class Machine:
         if len(data) >= 64 and (data[56:60] == b'RSC\x05' or data[48:56] == b'RISCV\0\0\0'):
             text_offset, image_size = struct.unpack_from('<QQ', data, 8)
             addr = RAM_BASE + text_offset
+            end = addr + max(image_size, len(data))
+            if addr < RAM_BASE or end > RAM_BASE + self.ram_size:
+                raise VMError('Linux image does not fit in guest RAM')
             self.load_bytes(addr, data)
-            return addr, addr + max(image_size, len(data)), {}
+            return addr, end, {}
         self.load_bytes(default_addr, data)
         return default_addr, default_addr + len(data), {}
 
     def load_elf(self, data, default_addr):
-        if data[4] != 2 or data[5] != 1 or struct.unpack_from('<H', data, 18)[0] != 243:
+        if len(data) < 64 or data[4] != 2 or data[5] != 1 \
+                or struct.unpack_from('<H', data, 18)[0] != 243:
             raise VMError('not a little-endian 64-bit RISC-V ELF file')
         entry, phoff, shoff = struct.unpack_from('<QQQ', data, 24)
         phentsize, phnum, shentsize, shnum, shstrndx = struct.unpack_from('<HHHHH', data, 54)
+        if phentsize < 56 or phnum > MAX_ELF_HEADERS or phoff > len(data) \
+                or phnum > (len(data) - phoff) // phentsize:
+            raise VMError('ELF program header table is truncated')
         segs = []
         for k in range(phnum):
             p = phoff + k * phentsize
             ptype, _, off, vaddr, paddr, filesz, memsz = struct.unpack_from('<IIQQQQQ', data, p)
             if ptype == 1 and memsz:
+                if filesz > memsz or off > len(data) or filesz > len(data) - off:
+                    raise VMError('ELF loadable segment is truncated or malformed')
                 segs.append((off, vaddr, paddr, filesz, memsz))
+                if len(segs) > MAX_ELF_LOAD_SEGMENTS:
+                    raise VMError('ELF has too many loadable segments')
         if not segs:
             raise VMError('ELF file has no loadable segments')
+        if sum(s[4] for s in segs) > self.ram_size * 2:
+            raise VMError('ELF loadable segments contain excessive overlapping data')
         lo = min(s[2] for s in segs)
         hi = max(s[2] + s[4] for s in segs)
         if RAM_BASE <= lo and hi <= RAM_BASE + self.ram_size:
@@ -251,8 +279,26 @@ class Machine:
             entry_pa = entry - vlo + default_addr
             segs = [(o, v, v - vlo + lo, f, m) for o, v, p, f, m in segs]
             hi = max(s[2] + s[4] for s in segs)
+        ram_end = RAM_BASE + self.ram_size
+        if entry_pa & 1 or not RAM_BASE <= entry_pa < ram_end:
+            raise VMError('ELF entry point is outside guest RAM or misaligned')
         for off, vaddr, paddr, filesz, memsz in segs:
-            self.load_bytes(paddr + bias, data[off:off + filesz] + bytes(memsz - filesz))
+            dest = paddr + bias
+            if dest < RAM_BASE or memsz > self.ram_size or dest > ram_end - memsz:
+                raise VMError('ELF loadable segment does not fit in guest RAM')
+        # Validate every segment before changing RAM, and avoid constructing one
+        # attacker-sized bytes object for a large BSS.
+        zero = bytes(1 << 20)
+        for off, vaddr, paddr, filesz, memsz in segs:
+            dest = paddr + bias
+            self.load_bytes(dest, data[off:off + filesz])
+            left = memsz - filesz
+            dest += filesz
+            while left:
+                n = min(left, len(zero))
+                self.load_bytes(dest, zero[:n])
+                dest += n
+                left -= n
         return entry_pa, hi + bias, self._elf_symbols(data, shoff, shentsize, shnum)
 
     @staticmethod
@@ -260,16 +306,35 @@ class Machine:
         syms = {}
         if not shoff:
             return syms
-        secs = [struct.unpack_from('<IIQQQQIIQQ', data, shoff + k * shentsize) for k in range(shnum)]
+        if shentsize < 64 or shnum > MAX_ELF_HEADERS or shoff > len(data) \
+                or shnum > (len(data) - shoff) // shentsize:
+            return syms
+        secs = [struct.unpack_from('<IIQQQQIIQQ', data, shoff + k * shentsize)
+                for k in range(shnum)]
+        count = 0
         for s in secs:
             if s[1] != 2:                               # SHT_SYMTAB
                 continue
+            if s[6] >= len(secs) or s[9] < 24 or s[4] > len(data) \
+                    or s[5] > len(data) - s[4]:
+                continue
             strtab = secs[s[6]]
-            for k in range(s[5] // 24):
-                name, info, other, shndx, value, size = struct.unpack_from('<IBBHQQ', data, s[4] + 24 * k)
+            if strtab[4] > len(data) or strtab[5] > len(data) - strtab[4]:
+                continue
+            for k in range(s[5] // s[9]):
+                if count >= MAX_ELF_SYMBOLS:
+                    return syms
+                count += 1
+                pos = s[4] + s[9] * k
+                name, info, other, shndx, value, size = struct.unpack_from('<IBBHQQ', data, pos)
                 if name:
-                    end = data.index(b'\0', strtab[4] + name)
-                    syms[data[strtab[4] + name:end].decode(errors='replace')] = value
+                    start = strtab[4] + name
+                    limit = strtab[4] + strtab[5]
+                    if start >= limit:
+                        continue
+                    end = data.find(b'\0', start, limit)
+                    if end >= 0:
+                        syms[data[start:end].decode(errors='replace')] = value
         return syms
 
     # ------------------------------------------------------------------ boot modes
@@ -325,8 +390,10 @@ class Machine:
         is honoured when the ELF has that symbol."""
         cpu = self.cpu
         entry, _, syms = self.load_kernel(image, RAM_BASE)
-        if 'tohost' in syms:
-            self.htif = (syms['tohost'], syms.get('fromhost'))
+        tohost = syms.get('tohost')
+        fromhost = syms.get('fromhost')
+        if self._valid_word(tohost):
+            self.htif = (tohost, fromhost if self._valid_word(fromhost) else None)
         cpu.priv = 3
         cpu.pc = entry
         cpu.update_tlbs()
@@ -358,6 +425,10 @@ class Machine:
                     d = clint.mtimecmp - now
                     if 0 < d < n:
                         n = d
+                    if max_insns is not None:
+                        n = min(n, max_insns - executed)
+                        if n <= 0:
+                            raise Halt(0, 'instruction limit reached')
                     ex = cpu.run_batch(n)
                     cpu.mtime += ex
                     cpu.instret += ex
@@ -392,12 +463,32 @@ class Machine:
             self.stats_insns += executed
             con.flush()
 
+    def wfi_deadline(self):
+        """When an enabled timer will next fire, or M64 if none ever will."""
+        cpu = self.cpu
+        deadline = M64
+        if cpu.mie & STIP:
+            deadline = cpu.stimecmp
+        if cpu.mie & MTIP and self.clint.mtimecmp < deadline:
+            deadline = self.clint.mtimecmp
+        return deadline
+
     def idle(self):
         """The hart executed WFI: wait for the next timer event or console input."""
         cpu = self.cpu
         con = self.console
         clint = self.clint
         net = self.net
+        # Only an interrupt enabled in mie can resume a stalled hart.  If none
+        # can ever arrive -- no device or software source enabled, and no enabled
+        # timer that will ever fire -- then stalling here would hold the process
+        # for as long as the guest likes, and no instruction budget could end it,
+        # because a stalled WFI retires nothing.  The spec makes WFI a hint, so
+        # treat it as the no-op it is allowed to be and let the guest spend its
+        # budget instead.
+        if not cpu.mie & IO_WAKE and self.wfi_deadline() == M64:
+            cpu.wfi = False
+            return
         while True:
             if net is not None:
                 net.poll()
@@ -409,11 +500,7 @@ class Machine:
                 cpu.wfi = False
                 return
             # only timers whose interrupt is enabled can end the WFI
-            deadline = M64
-            if cpu.mie & STIP:
-                deadline = cpu.stimecmp
-            if cpu.mie & MTIP and clint.mtimecmp < deadline:
-                deadline = clint.mtimecmp
+            deadline = self.wfi_deadline()
             ticks = deadline - cpu.mtime        # > 0, or the interrupt would be pending
             if self.realtime or deadline == M64:
                 timeout = min(ticks / TIMEBASE, 0.5)
@@ -437,26 +524,34 @@ class Machine:
 
     def poll_htif(self):
         tohost, fromhost = self.htif
-        o = tohost - RAM_BASE
-        v = self.cpu.mQ[o >> 3]
+        raw = self.phys_read(tohost, 8)
+        if raw is None:
+            self.htif = None
+            return
+        v, = struct.unpack('<Q', raw)
         if not v:
             return
         dev, cmd, payload = v >> 56, (v >> 48) & 0xFF, v & ((1 << 48) - 1)
-        self.cpu.mQ[o >> 3] = 0
+        self.phys_write(tohost, bytes(8))
         if dev == 0 and cmd == 0:
             if payload & 1:
                 raise Halt(payload >> 1, 'htif exit')
-            args = struct.unpack('<8Q', self.phys_read(payload, 64))
             ret = -1
-            if args[0] == 64:                          # write(fd, buf, len)
-                data = self.phys_read(args[2], args[3])
-                if data is not None:
-                    self.console.write(data)
-                    ret = args[3]
-            self.phys_write(payload, struct.pack('<q', ret))
+            raw = self.phys_read(payload, 64)
+            if raw is not None:
+                args = struct.unpack('<8Q', raw)
+                if args[0] == 64:                      # write(fd, buf, len)
+                    data = self.phys_read(args[2], args[3])
+                    if data is not None:
+                        self.console.write(data)
+                        ret = args[3]
+                self.phys_write(payload, struct.pack('<q', ret))
             if fromhost:
                 self.phys_write(fromhost, struct.pack('<Q', 1))
         elif dev == 1 and cmd == 1:
             self.console.write(bytes((payload & 0xFF,)))
             if fromhost:
                 self.phys_write(fromhost, struct.pack('<Q', (1 << 56) | (1 << 48)))
+
+    def _valid_word(self, pa):
+        return pa is not None and not pa & 7 and self.phys_read(pa, 8) is not None

@@ -53,6 +53,9 @@ def parse_args(argv):
     p.add_argument('--no-jit-cache', action='store_true',
                    help='neither read nor write the compiled-code cache '
                         '(~/.cache/pyvm, or $PYVM_CACHE_DIR)')
+    p.add_argument('--untrusted', action='store_true',
+                   help='reduce the attack surface for hostile guests: pure Python '
+                        'interpreter, no network, read-only disk, and no code caches')
     a = p.parse_args(argv)
     if not (a.kernel or a.bare):
         p.error('need --kernel (Linux) or --bare (bare-metal program)')
@@ -80,9 +83,15 @@ def default_bootargs(a):
     return args
 
 
-def read(path):
-    with open(path, 'rb') as f:
-        return f.read()
+def read(path, limit=None):
+    try:
+        with open(path, 'rb') as f:
+            data = f.read() if limit is None else f.read(limit + 1)
+    except OSError as e:
+        raise VMError('cannot read %r: %s' % (path, e.strerror))
+    if limit is not None and len(data) > limit:
+        raise VMError('%s is larger than guest RAM (%d bytes)' % (path, limit))
+    return data
 
 
 def pick_from_menu(argv):
@@ -117,6 +126,17 @@ def main(argv=None):
         sys.stderr.write('pyvm: cancelled\n')
         return 0
     a = parse_args(argv)
+    if a.untrusted:
+        # ctypes/native code, generated Python, writable disks, and host sockets
+        # are useful accelerators/devices, but none is needed to emulate RISC-V.
+        # Keep the hostile-guest boundary inside ordinary Python and guest RAM.
+        native.ENABLED = False
+        jit.ENABLED = False
+        jit.CACHE = False
+        jit.WORKERS = 0
+        a.disk_ro = True
+        a.net = 'none'
+        a.net_dump = None
     if a.no_native:
         native.ENABLED = False
     if a.no_jit:
@@ -128,27 +148,31 @@ def main(argv=None):
     console = Console()
     code = 1
     m = None
+    backend = dump = None
     netstats = None
     t0 = time.monotonic()
     try:
         backend, dump = make_net(a)
         m = Machine(console, mem_mb=a.mem, disk=a.disk, disk_readonly=a.disk_ro,
                     realtime=not a.no_realtime, net=backend, net_dump=dump)
+        image_limit = m.ram_size
         if a.bare:
-            m.boot_bare(read(a.bare))
+            m.boot_bare(read(a.bare, image_limit))
         else:
             bootargs = a.append if a.append is not None else default_bootargs(a)
             if a.dump_dtb:
-                m.boot_linux(read(a.kernel), read(a.initrd) if a.initrd else None, bootargs)
+                m.boot_linux(read(a.kernel, image_limit),
+                             read(a.initrd, image_limit) if a.initrd else None, bootargs)
                 blob = m.dtb_blob
                 with open(a.dump_dtb, 'wb') as f:
                     f.write(blob)
                 console.close()
                 print('wrote %s (%d bytes)' % (a.dump_dtb, len(blob)))
                 return 0
-            m.boot_linux(read(a.kernel), read(a.initrd) if a.initrd else None, bootargs,
-                         dtb=read(a.dtb) if a.dtb else None,
-                         bios=read(a.bios) if a.bios else None)
+            m.boot_linux(read(a.kernel, image_limit),
+                         read(a.initrd, image_limit) if a.initrd else None, bootargs,
+                         dtb=read(a.dtb, image_limit) if a.dtb else None,
+                         bios=read(a.bios, image_limit) if a.bios else None)
             if console.tty:
                 sys.stderr.write('pyvm: RISC-V RV64GC, %d MiB RAM. Press Ctrl-A X to quit.\r\n'
                                  % a.mem)
@@ -171,6 +195,12 @@ def main(argv=None):
         if m is not None:
             netstats = m.net.stats() if m.net is not None else None
             m.close()
+        else:
+            # Machine construction can fail after a TAP/capture file was opened.
+            if backend is not None:
+                backend.close()
+            if dump is not None:
+                dump.close()
         console.close()
     if a.stats and m is not None:
         dt = time.monotonic() - t0

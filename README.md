@@ -25,6 +25,25 @@ compiler (or `--no-native`) pyvm is pure Python, exactly as before.
 | Timer | 10 MHz timebase; guest time advances 1 tick per instruction, and idle (WFI) periods are slept in real time |
 | Network | virtio-net, with a NAT gateway (DHCP/DNS/ICMP/TCP/UDP, port forwarding) written in Python — or a host TAP device |
 
+### Running an untrusted guest
+
+A virtual machine is not automatically a security sandbox.  The normal mode is
+optimized for a guest you control: it may load the optional C accelerator,
+compile hot guest code into Python functions, write the attached disk, and open
+host sockets through user networking.
+
+For a hostile kernel or bare-metal image, use:
+
+```sh
+python3 -m pyvm --untrusted -k Image -i rootfs.cpio --max-insns 100000000
+```
+
+`--untrusted` uses only the Python interpreter, disables the JIT and its cache,
+removes networking, and forces an attached disk read-only.  `--max-insns` is
+separate because an appropriate budget depends on the workload.  Guest serial
+output still goes to the process's stdout, and this is not a replacement for an
+OS-level process sandbox when running code from an adversarial tenant.
+
 ### Memory map / devices
 
 | Address | Device | IRQ | Linux driver |

@@ -42,6 +42,8 @@ IRQ_ORDER = (11, 3, 7, 9, 1, 5)          # MEI, MSI, MTI, SEI, SSI, STI
 
 PPN_MASK = (1 << 44) - 1
 CODE_STORE_LIMIT = 256          # slow-path stores before a code page is demoted to data
+MAX_CODE_PAGES = 1024           # bound Python metadata controlled by guest fetches
+MAX_TLB_ENTRIES = 16384         # all Python translation caches combined
 MISA = (2 << 62) | sum(1 << (ord(c) - ord('A')) for c in 'ACDFIMSU')
 
 CAUSE_NAMES = {
@@ -287,11 +289,13 @@ class CPU:
         rp = o >> 12
         pg = self.code_pages.get(rp)
         if pg is None:
+            if len(self.code_pages) >= MAX_CODE_PAGES:
+                self.invalidate_code(next(iter(self.code_pages)))
             pg = self.new_code_page(rp)
             for d in self.wtlbs:        # stores to this page must now take the slow path
                 d.clear()
         vpn = pc >> 12
-        self.itlb[vpn] = pg
+        self._cache_tlb(self.itlb, vpn, pg)
         if level:
             self._note_super(vpn, level)
         return pg
@@ -378,13 +382,27 @@ class CPU:
             for v in vpns:
                 d.pop(v, None)
 
+    def _cache_tlb(self, tlb, vpn, value):
+        """Insert one translation while keeping guest-selected aliases bounded."""
+        if vpn not in tlb and sum(map(len, self.tlb_sets.values())) >= MAX_TLB_ENTRIES:
+            for d in self.tlb_sets.values():
+                d.clear()
+            self.super_regions.clear()
+        tlb[vpn] = value
+
     def _note_super(self, vpn, level):
         key = (level, vpn >> (9 * level))
         lst = self.super_regions.get(key)
+        if (lst is None or vpn not in lst) and \
+                sum(map(len, self.super_regions.values())) >= MAX_TLB_ENTRIES:
+            for d in self.tlb_sets.values():
+                d.clear()
+            self.super_regions.clear()
+            lst = None
         if lst is None:
-            self.super_regions[key] = [vpn]
+            self.super_regions[key] = {vpn}
         else:
-            lst.append(vpn)
+            lst.add(vpn)
 
     # ------------------------------------------------------------------ MMU
     def translate(self, a, acc):
@@ -454,7 +472,7 @@ class CPU:
         o = pa - RAM_BASE
         if 0 <= o < self.ram_size:
             vpn = a >> 12
-            self.rtlb[vpn] = o - a
+            self._cache_tlb(self.rtlb, vpn, o - a)
             if level:
                 self._note_super(vpn, level)
             if size == 8:
@@ -488,7 +506,7 @@ class CPU:
                     return
                 self.invalidate_code(rp)    # page is mostly data now: demote it
             vpn = a >> 12
-            self.wtlb[vpn] = o - a
+            self._cache_tlb(self.wtlb, vpn, o - a)
             if level:
                 self._note_super(vpn, level)
             self._write_ram(o, size, v)
@@ -519,7 +537,7 @@ class CPU:
         if rp in self.code_pages:
             self.invalidate_code(rp)
         vpn = a >> 12
-        self.wtlb[vpn] = o - a
+        self._cache_tlb(self.wtlb, vpn, o - a)
         if level:
             self._note_super(vpn, level)
         return o

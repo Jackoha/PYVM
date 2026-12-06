@@ -17,9 +17,19 @@ class PcapWriter:
             return
         t = time.time()
         data = bytes(f[:self.snaplen])
-        self.f.write(struct.pack('<IIII', int(t), int(t % 1 * 1e6), len(data), len(f)))
-        self.f.write(data)
-        self.f.flush()
+        try:
+            self.f.write(struct.pack('<IIII', int(t), int(t % 1 * 1e6),
+                                     len(data), len(f)))
+            self.f.write(data)
+            self.f.flush()
+        except OSError:
+            # Packet capture is optional; a closed/full output must not let a
+            # guest packet terminate the VM.
+            try:
+                self.f.close()
+            except OSError:
+                pass
+            self.f = None
 
     def close(self):
         if self.f is not None:

@@ -15,9 +15,11 @@ skipped when ./busybox.static or ./apk.static is absent.
 """
 
 import argparse
+import io
 import os
 import subprocess
 import sys
+import tarfile
 import tempfile
 import types
 
@@ -26,6 +28,7 @@ sys.path.insert(0, os.path.join(ROOT, 'tools'))
 sys.path.insert(0, os.path.join(ROOT, 'tests'))
 
 import mkrootfs                                                 # noqa: E402
+import mkalpine                                                 # noqa: E402
 from test_applets import cpio_entries                            # noqa: E402
 
 BUSYBOX = os.path.join(ROOT, 'busybox.static')
@@ -114,6 +117,60 @@ def t_missing_keys():
     e, _ = build(apk_keys=os.path.join(ROOT, 'no-such-keys'))
     if 'sbin/apk.static' in e or 'usr/bin/apk' in e:
         raise AssertionError('apk was installed without any keys to verify with')
+
+
+@test('archive extraction cannot escape through names or symlink parents')
+def t_safe_untar():
+    with tempfile.TemporaryDirectory(prefix='pyvm-untar-outside-') as outside:
+        blob = io.BytesIO()
+        with tarfile.open(fileobj=blob, mode='w') as t:
+            absolute = tarfile.TarInfo('/outside-absolute')
+            absolute.size = 1
+            t.addfile(absolute, io.BytesIO(b'x'))
+            traversal = tarfile.TarInfo('../../outside-parent')
+            traversal.size = 1
+            t.addfile(traversal, io.BytesIO(b'x'))
+            link = tarfile.TarInfo('escape')
+            link.type = tarfile.SYMTYPE
+            link.linkname = outside
+            t.addfile(link)
+            through = tarfile.TarInfo('escape/escaped')
+            through.size = 1
+            t.addfile(through, io.BytesIO(b'x'))
+            safe = tarfile.TarInfo('etc/safe')
+            safe.size = 2
+            t.addfile(safe, io.BytesIO(b'ok'))
+        with tempfile.TemporaryDirectory(prefix='pyvm-untar-') as tree:
+            with tarfile.open(fileobj=io.BytesIO(blob.getvalue()), mode='r:') as t:
+                mkalpine.untar(t, tree)
+            if os.path.exists(os.path.join(tree, 'outside-absolute')) \
+                    or os.path.exists(os.path.join(tree, 'outside-parent')):
+                raise AssertionError('an absolute or parent path was extracted')
+            if os.path.exists(os.path.join(outside, 'escaped')):
+                raise AssertionError('tar followed a symlink outside the extraction tree')
+            with open(os.path.join(tree, 'etc/safe'), 'rb') as f:
+                if f.read() != b'ok':
+                    raise AssertionError('the safe archive member was not extracted')
+
+            # The builder writes configuration after extraction.  A malicious
+            # archive must not be able to redirect those host-side writes.
+            os.symlink(outside, os.path.join(tree, 'redirect'))
+            try:
+                mkalpine.write(tree, 'redirect/escaped-later', b'bad')
+            except SystemExit:
+                pass
+            else:
+                raise AssertionError('a post-extraction write followed an outside symlink')
+            if os.path.exists(os.path.join(outside, 'escaped-later')):
+                raise AssertionError('a builder write escaped the staging tree')
+            try:
+                mkrootfs.DirWriter(tree).file('redirect/escaped-writer', b'bad')
+            except ValueError:
+                pass
+            else:
+                raise AssertionError('DirWriter followed an outside symlink')
+            if os.path.exists(os.path.join(outside, 'escaped-writer')):
+                raise AssertionError('DirWriter escaped the staging tree')
 
 
 # ---------------------------------------------------------------- the wrapper

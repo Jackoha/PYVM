@@ -56,7 +56,10 @@ HOT = 32                # tier-0 runs of an entry before its page is compiled
 MAX_INSNS = 64          # guest instructions per sub-block
 MAX_REGION = 1500       # guest instructions per region (bounds compile time)
 MAX_INFLIGHT = 64       # builds outstanding at the workers (more wait in a backlog)
-MAX_CODES = 8192        # compiled regions kept in memory for reuse
+MAX_CODES = 1024        # compiled regions kept in memory for reuse
+MAX_BACKLOG = 1024      # pages waiting for a compiler slot
+MAX_IR_CACHE = 65536    # guest-selected instruction words
+MAX_DISK_REGIONS = 2048 # decoded cache records retained in this process
 
 # Settings (pyvm.__main__ sets these from the command line before a Machine is
 # made; the environment variables give the same control to other callers).
@@ -264,6 +267,8 @@ def ir(insn):
     r = _IR_CACHE.get(insn)
     if r is None:
         r = ir32(insn) if (insn & 3) == 3 else ir16(insn)
+        if len(_IR_CACHE) >= MAX_IR_CACHE:
+            _IR_CACHE.clear()
         _IR_CACHE[insn] = r
     return r
 
@@ -514,6 +519,10 @@ class JIT:
             if cb is None:
                 cb = marshal.dumps(code)
             ent = (entries, cb, lines, calls)   # marshalled when saved
+            if digest not in self.disk and len(self.disk) >= MAX_DISK_REGIONS:
+                for old in list(self.disk)[:MAX_DISK_REGIONS // 2]:
+                    self.disk.pop(old, None)
+                    self.disk_new.pop(old, None)
             self.disk[digest] = self.disk_new[digest] = ent
 
     def install(self, page, entries, code):
@@ -582,6 +591,8 @@ class JIT:
         """Ask a worker to build the page's region.  False if none can be asked."""
         if len(self.inflight) >= MAX_INFLIGHT:
             if page.building is None:       # busy: queue it, stay in tier 0 meanwhile
+                if len(self.backlog) >= MAX_BACKLOG:
+                    return True
                 page.building = -1
                 self.backlog.append(page)
             return True
@@ -1374,6 +1385,8 @@ def load_cache(path):
         if pos + n > len(data):
             break
         d[digest] = data[pos:pos + n]
+        if len(d) > MAX_DISK_REGIONS:
+            del d[next(iter(d))]
         pos += n
     return d
 

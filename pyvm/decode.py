@@ -19,6 +19,7 @@ S64 = 1 << 63
 M32 = 0xFFFFFFFF
 HI32 = 0xFFFFFFFF00000000
 FS = 3 << 13            # mstatus.FS
+MAX_DECODE_CACHE = 65536
 
 
 def sx(v, bits):
@@ -1165,6 +1166,8 @@ def build(cpu):
                 h = decode32(insn)
             else:
                 h = decode16(insn)
+            if len(cache) >= MAX_DECODE_CACHE:
+                cache.clear()
             cache[insn] = h
         return h
 

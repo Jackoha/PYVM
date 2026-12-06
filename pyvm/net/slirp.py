@@ -42,6 +42,11 @@ TIME_WAIT = 5.0
 UDP_IDLE, DNS_IDLE, ICMP_IDLE = 120.0, 20.0, 30.0
 FRAG_TIMEOUT = 10.0
 RX_LIMIT = 512              # frames queued for the guest before we drop
+MAX_TCP = 256               # bound guest-created host sockets and select() inputs
+MAX_UDP = 256
+MAX_ICMP = 64
+MAX_FRAGS = 64
+MAX_IP_PAYLOAD = 65535 - 20
 
 CONNECTING, SYN_SENT, SYN_RCVD, ESTABLISHED, DEAD = 0, 1, 2, 3, 4
 
@@ -203,9 +208,12 @@ class _Tcp:
         if data:
             if soff <= self.rcv_nxt < soff + len(data):
                 chunk = data[self.rcv_nxt - soff:]
-                self.to_host += chunk
-                self.rcv_nxt += len(chunk)
-                self.flush_to_host()
+                room = max(0, RCV_BUF - len(self.to_host))
+                if room:
+                    chunk = chunk[:room]
+                    self.to_host += chunk
+                    self.rcv_nxt += len(chunk)
+                    self.flush_to_host()
             self.ack()                                  # also re-ACKs out-of-order data
         if flags & TH_FIN:
             if soff + len(data) == self.rcv_nxt and not self.guest_fin:
@@ -507,6 +515,8 @@ class Slirp:
                  restrict=False, debug=False):
         self.net, self.mask = frame.parse_cidr(network)
         base = int.from_bytes(self.net, 'big')
+        if base > 0xFFFFFFFF - 15:
+            raise ValueError('network %r has no room for the virtual hosts' % network)
         self.host_ip = frame.ip2b(host) if host else (base + 2).to_bytes(4, 'big')
         self.dns_ip = frame.ip2b(dns) if dns else (base + 3).to_bytes(4, 'big')
         self.guest_ip = frame.ip2b(guest) if guest else (base + 15).to_bytes(4, 'big')
@@ -514,6 +524,8 @@ class Slirp:
         self.mac = frame.mac2b(mac)
         self.guest_mac = self.mac
         self.mtu = int(mtu)
+        if not 576 <= self.mtu <= 65535:
+            raise ValueError('MTU must be between 576 and 65535')
         self.restrict = bool(restrict)
         self.debug = bool(debug)
         self.resolvers = [dnsserver] if dnsserver else host_resolvers()
@@ -658,6 +670,14 @@ class Slirp:
             if ip is None:
                 return
         src, dst, proto, seg = ip['src'], ip['dst'], ip['proto'], ip['payload']
+        # A single-hart VM has one configured guest address.  Do not let a
+        # compromised guest multiply NAT state by spoofing arbitrary sources.
+        # 0.0.0.0 is only valid for the DHCP client before it has an address.
+        if src != self.guest_ip:
+            if not (src == frame.ANY_IP and proto == IPPROTO_UDP
+                    and (frame.parse_udp(seg) or (None, None))[0:2] == (68, 67)):
+                self.dropped += 1
+                return
         if proto == IPPROTO_UDP:
             self._udp(src, dst, seg)
         elif proto == IPPROTO_TCP:
@@ -671,8 +691,25 @@ class Slirp:
         for k, v in list(self.frags.items()):
             if now - v[0] > FRAG_TIMEOUT:
                 del self.frags[k]
-        slot = self.frags.setdefault(key, [now, {}, None])
-        slot[1][ip['off']] = bytes(ip['payload'])
+        payload = bytes(ip['payload'])
+        end = ip['off'] + len(payload)
+        if end > MAX_IP_PAYLOAD or (ip['mf'] and len(payload) % 8):
+            self.dropped += 1
+            return None
+        slot = self.frags.get(key)
+        if slot is None:
+            if len(self.frags) >= MAX_FRAGS:
+                oldest = min(self.frags, key=lambda k: self.frags[k][0])
+                del self.frags[oldest]
+                self.dropped += 1
+            slot = self.frags[key] = [now, {}, None]
+        for off, old in slot[1].items():
+            old_end = off + len(old)
+            if ip['off'] < old_end and off < end and (off != ip['off'] or old != payload):
+                del self.frags[key]                    # ambiguous overlap: drop the datagram
+                self.dropped += 1
+                return None
+        slot[1][ip['off']] = payload
         if not ip['mf']:
             slot[2] = ip['off'] + len(ip['payload'])
         if slot[2] is None:
@@ -731,6 +768,9 @@ class Slirp:
         target = self._l4_target(dst, dport)
         if target is None:
             return
+        if len(self.udp) >= MAX_UDP:
+            self.dropped += 1
+            return
         idle = DNS_IDLE if dst == self.dns_ip else UDP_IDLE
         try:
             sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -776,6 +816,9 @@ class Slirp:
         key = (src, ident, dst)
         c = self.icmp.get(key)
         if c is None:
+            if len(self.icmp) >= MAX_ICMP:
+                self.dropped += 1
+                return
             try:
                 sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, IPPROTO_ICMP)
                 sock.setblocking(False)
@@ -814,6 +857,9 @@ class Slirp:
         target = self._l4_target(dst, dport)
         if target is None:
             return self._rst(key, seq, ack, flags, len(data))
+        if len(self.tcp) >= MAX_TCP:
+            self.dropped += 1
+            return self._rst(key, seq, ack, flags, len(data))
         try:
             sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             sock.setblocking(False)
@@ -844,6 +890,10 @@ class Slirp:
 
     def open_to_guest(self, sock, gport):
         """A host connection arrived on a forwarded port: open one to the guest."""
+        if len(self.tcp) >= MAX_TCP:
+            self.dropped += 1
+            sock.close()
+            return
         port = self._free_port(gport, self.tcp)
         if port is None:
             sock.close()
@@ -886,7 +936,10 @@ class Slirp:
             ln = data[i + 1]
             opts[t] = bytes(data[i + 2:i + 2 + ln])
             i += 2 + ln
-        mtype = opts.get(53, b'\0')[0]
+        mopt = opts.get(53)
+        if not mopt:
+            return
+        mtype = mopt[0]
         if mtype == 1:
             reply = 2                                   # DISCOVER -> OFFER
         elif mtype in (3, 8):
@@ -922,6 +975,8 @@ class Slirp:
         gaddr, _, gport = guestpart.rpartition(':')
         if not hport.isdigit() or not gport.isdigit():
             raise NetError('bad hostfwd %r (want tcp::2222-:22)' % spec)
+        if not 0 < int(hport) <= 65535 or not 0 < int(gport) <= 65535:
+            raise NetError('hostfwd %r: ports must be between 1 and 65535' % spec)
         if gaddr and frame.ip2b(gaddr) != self.guest_ip:
             raise NetError('hostfwd %r: the guest is %s' % (spec, frame.b2ip(self.guest_ip)))
         kind = socket.SOCK_STREAM if proto == 'tcp' else socket.SOCK_DGRAM

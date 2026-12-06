@@ -42,7 +42,8 @@ ALPINE_MEM = $(if $(filter command line,$(origin MEM)),$(MEM),256)
 
 .PHONY: busybox apk-static rootfs kernel kernels get-kernel alpine apk \
 	run run-initrd run-disk run-alpine \
-	test test-net test-slirp test-persist test-launcher test-applets test-apk test-jit boot-phases
+	test test-net test-slirp test-persist test-launcher test-applets test-apk test-jit \
+	test-security boot-phases
 
 busybox: busybox.static
 busybox.static:
@@ -130,6 +131,9 @@ test-apk:
 
 test-jit:
 	$(PYTHON) tests/test_jit.py
+
+test-security:
+	$(PYTHON) tests/test_security.py
 
 boot-phases: $(IMAGE) rootfs.cpio
 	$(PYTHON) tests/boot_phases.py --kernel $(IMAGE) --initrd rootfs.cpio \
