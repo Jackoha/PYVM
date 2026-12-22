@@ -25,7 +25,9 @@ from .sbi import SBI
 from . import fdt
 from .errors import Halt, VMError
 
-TIMEBASE = 10_000_000       # timer ticks per second (guest time: 1 tick per instruction)
+TIMEBASE = 10_000_000       # timer ticks per second
+MIN_BATCH = 4096            # do not cut a batch shorter than this for a timer
+MAX_STEP = TIMEBASE // 10   # a longer gap means pyvm was paused, not the guest running
 BATCH = 1 << 16             # instructions between device/interrupt polls (< 1 ms)
 MB = 1 << 20
 # Interrupts that can arrive while the hart is stalled in WFI from something
@@ -432,21 +434,26 @@ class Machine:
         clint = self.clint
         net = self.net
         executed = 0
+        realtime = self.realtime
+        clock = time.monotonic
+        last = clock()                      # host time that cpu.mtime corresponds to
         try:
             while True:
                 if cpu.wfi:
                     self.idle()
+                    last = clock()
                 else:
-                    # stop the batch exactly when the next (future) timer event is due;
+                    # stop the batch when the next (future) timer event is due;
                     # an already-expired timer is pending in mip and needs no batch cut
                     n = BATCH
+                    floor = MIN_BATCH if realtime else 1
                     now = cpu.mtime
                     d = cpu.stimecmp - now
                     if 0 < d < n:
-                        n = d
+                        n = max(d, floor)
                     d = clint.mtimecmp - now
                     if 0 < d < n:
-                        n = d
+                        n = max(d, floor)
                     if max_insns is not None:
                         n = min(n, max_insns - executed)
                         if n <= 0:
@@ -454,7 +461,15 @@ class Machine:
                     # a batch that only trapped still takes time, or a guest whose
                     # trap handler faults would stop the clock and never use up max_insns
                     ex = cpu.run_batch(n) or 1
-                    cpu.mtime += ex
+                    if realtime:
+                        # The guest's clock follows the host's.  Counting
+                        # instructions instead would run it many times too fast
+                        # and every timeout in the guest would expire early.
+                        ticks = int((clock() - last) * TIMEBASE)
+                        last += ticks / TIMEBASE
+                        cpu.mtime += min(ticks, MAX_STEP)
+                    else:
+                        cpu.mtime += ex     # deterministic: one tick per instruction
                     cpu.instret += ex
                     executed += ex
                     if max_insns is not None and executed >= max_insns:
