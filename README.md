@@ -613,18 +613,31 @@ pyvm:~# export ANTHROPIC_API_KEY=sk-ant-...
 pyvm:~# claude
 ```
 
-**Expect to wait a little.** `claude --version` takes 60 s the first time and 43 s
-after that, and `claude -p` with a wrong key about 59 s to be turned away by the
+**Expect to wait a little.** `claude --version` takes 33 s the first time and 10 s
+after that, the interactive screen appears after about 65 s the first time, and
+`claude -p` with a wrong key takes about 75 s to be turned away by the
 API. A conversation with a real key has not been tested. [Freezing the
 machine](#freezing-a-machine-snapshots) once `claude` is up saves repeating the
 startup, though connections open at that moment are lost.
+
+An image built earlier holds an older release. `make claude` would rebuild it and
+lose what you keep in it; to upgrade it in place, run this in the guest:
+
+```sh
+cd /root && curl -fsSLO https://registry.npmjs.org/@anthropic-ai/claude-code/-/claude-code-2.1.112.tgz
+tar xzf claude-code-2.1.112.tgz package/cli.js package/package.json
+mv package/* /usr/lib/node_modules/@anthropic-ai/claude-code/
+rm -r package claude-code-2.1.112.tgz
+grep -q AUTOUPDATER /usr/bin/claude || sed -i '2i export DISABLE_AUTOUPDATER=1' /usr/bin/claude
+```
 
 What `--claude-code` does, and why:
 
 - It builds from Alpine **edge**, where Node.js is packaged for riscv64, and adds
   `ripgrep` and `git`.
-- It installs Claude Code **1.0.128**. Version 2.x is a native binary with no
-  riscv64 build; 1.0.128 is the last 1.x release, a single JavaScript bundle.
+- It installs Claude Code **2.1.112** (April 2026), the last release published as
+  a single JavaScript bundle. Later ones are native binaries with no riscv64
+  build, so the launcher also turns the auto-updater off.
 - The `claude` launcher uses Alpine's `rg` (the bundled one has no riscv64
   build), keeps Node's compile cache on disk, and preloads a small shim for
   `buffer.SlowBuffer`, which edge's Node has removed and this release needs.
