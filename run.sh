@@ -132,6 +132,15 @@ if [ ! -f "$IMAGE" ] || [ $REBUILD = 1 ] || \
     command -v riscv64-linux-gnu-gcc >/dev/null 2>&1 || command -v clang >/dev/null 2>&1 \
         || ls /usr/bin/clang-* >/dev/null 2>&1 \
         || die "need a riscv64 cross compiler (riscv64-linux-gnu-gcc) or clang/LLVM"
+    # An earlier `sudo ./run.sh` leaves root-owned files that a normal build
+    # cannot replace; say so instead of failing halfway through make.
+    for f in "$LINUX_DIR" "$LINUX_DIR/build-pyvm-$CONFIG" "$IMAGE"; do
+        if [ -e "$f" ] && [ ! -w "$f" ]; then
+            die "cannot write to $f (owned by $(stat -c %U "$f"), probably from an earlier sudo run).
+Take the files back, then run this again without sudo:
+    sudo chown -R \"\$(id -un):\$(id -gn)\" '$PWD'"
+        fi
+    done
     step "Building the kernel ($CONFIG config) -> $IMAGE   (first build takes a few minutes)"
     tools/build_linux.sh "$LINUX_DIR" "$CONFIG" "$PWD/$IMAGE"
 else
