@@ -121,9 +121,11 @@ def t_keys(cfg):
     menu = fresh_menu(cfg)
     mem = menu.by_key['mem']
     before = mem.value
-    win = FakeWin(keys=[curses.KEY_DOWN, curses.KEY_DOWN, curses.KEY_RIGHT, ord('q')])
+    # Row 0 is the Saved VM selector, then Kernel, Root, Memory: three Downs.
+    row = menu.rows.index(mem)
+    win = FakeWin(keys=[curses.KEY_DOWN] * row + [curses.KEY_RIGHT, ord('q')])
     assert launcher._loop(win, menu) is None, 'q should cancel'
-    assert menu.cursor == 2, 'cursor at %d, expected the Memory row' % menu.cursor
+    assert menu.cursor == row, 'cursor at %d, expected the Memory row %d' % (menu.cursor, row)
     assert mem.value != before, 'right arrow did not change the value'
     if VERBOSE:
         print('   memory %s -> %s' % (before, mem.value))
@@ -196,6 +198,61 @@ def t_persist(cfg):
     if VERBOSE:
         print('   restored memory=%s stats=on cmdline=%r'
               % (again.by_key['mem'].show(), again.by_key['append'].value))
+
+
+@test('a VM can be named, reopened in a later session, and deleted')
+def t_named_vm(cfg):
+    # Save the current settings under a name, with a distinctive memory size.
+    menu = fresh_menu(cfg)
+    menu.by_key['mem'].index = 0
+    menu.by_key['append'].value = 'console=ttyS0 quiet'
+    msg = menu.save_vm('tiny')
+    assert 'tiny' in msg, 'save gave no confirmation: %r' % msg
+    assert 'tiny' in menu.vms, 'the VM was not recorded'
+    # It is in the selector, and selecting it is a no-op for settings already set.
+    assert any(v == 'tiny' for v, _ in menu.vm_field.options), 'not offered in the menu'
+
+    # A brand-new menu (as if next session) sees it and can open it, which must
+    # restore the settings that were saved -- not the current defaults.
+    again = launcher.Menu('.', probe=launcher.Probe('.', path=cfg))
+    assert 'tiny' in again.vms, 'the VM did not persist to disk'
+    again.by_key['mem'].index = 3                       # drift away from the saved size
+    msg = again.load_vm('tiny')
+    assert 'tiny' in msg, 'open gave no confirmation: %r' % msg
+    assert again.current_vm == 'tiny', 'the open VM is not remembered'
+    assert again.by_key['mem'].value == launcher.MEM_CHOICES[0], 'memory not restored'
+    assert again.by_key['append'].value == 'console=ttyS0 quiet', 'cmdline not restored'
+
+    # Deleting it removes it from the file and the selector.
+    again.delete_vm('tiny')
+    assert 'tiny' not in again.vms, 'delete did not forget the VM'
+    third = launcher.Menu('.', probe=launcher.Probe('.', path=cfg))
+    assert 'tiny' not in third.vms, 'the delete did not reach disk'
+    if VERBOSE:
+        print('   saved, reopened in a fresh menu, then deleted "tiny"')
+
+
+@test('the arrows open a saved VM, and (current settings) leaves it')
+def t_named_vm_arrows(cfg):
+    menu = fresh_menu(cfg)
+    menu.by_key['mem'].index = 0
+    menu.save_vm('small')
+    menu.by_key['mem'].index = len(launcher.MEM_CHOICES) - 1   # change away from it
+    # Start on (current settings), put the cursor on the Saved VM row, and press
+    # right: it steps onto "small" and loads it.
+    menu.vm_field.index = 0
+    vm_row = menu.rows.index(menu.vm_field)
+    win = FakeWin(keys=[curses.KEY_RIGHT, ord('q')])
+    menu.cursor = vm_row
+    launcher._loop(win, menu)
+    assert menu.vm_field.value == 'small', 'the arrow did not land on the saved VM'
+    assert menu.by_key['mem'].value == launcher.MEM_CHOICES[0], 'opening did not restore memory'
+    # Arrowing back to the first option (current settings) clears the current VM.
+    menu.vm_field.index = 0
+    launcher._vm_stepped(menu, menu.vm_field)
+    assert menu.current_vm is None, 'current settings should not be a named VM'
+    if VERBOSE:
+        print('   right arrow opened "small"; (current settings) cleared it')
 
 
 # ------------------------------------------------------- fetching a kernel

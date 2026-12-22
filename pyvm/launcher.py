@@ -14,6 +14,13 @@ chosen and comes back with the new image selected.
 
 Probing an image costs a `debugfs` call, so results are cached in
 `.pyvm-launcher.json` next to the images, together with the last choice made.
+
+The same file keeps *named VMs*: press `w` to save the current choice under a
+name, and it joins the `Saved VM` row at the top of the menu, where the arrows
+reopen it next time -- settings and all.  A VM is only a saved configuration, so
+what it remembers between boots is whatever its root filesystem remembers: name
+one that boots a disk image and your files are still there; name one on an
+initramfs and only the settings come back.
 """
 
 import json
@@ -26,6 +33,7 @@ import sys
 import time
 
 CONFIG = '.pyvm-launcher.json'
+VM_KEY = '__vm__'          # the Saved VM selector's key; never part of a snapshot
 MEM_CHOICES = [64, 128, 256, 512, 1024, 2048]
 NET_CHOICES = [
     ('user', 'NAT gateway in Python, no privileges needed'),
@@ -142,9 +150,11 @@ class Probe:
             pass
         self.cache = self.data.setdefault('probe', {})
 
-    def save(self, settings=None):
+    def save(self, settings=None, vms=None):
         if settings is not None:
             self.data['last'] = settings
+        if vms is not None:
+            self.data['vms'] = vms
         try:
             with open(self.path, 'w') as f:
                 json.dump(self.data, f, indent=1, sort_keys=True)
@@ -153,6 +163,11 @@ class Probe:
 
     def last(self):
         return self.data.get('last') or {}
+
+    def vms(self):
+        """The named VMs saved here, a mapping of name -> settings snapshot."""
+        saved = self.data.get('vms')
+        return dict(saved) if isinstance(saved, dict) else {}
 
     def describe(self, path, kernel=False):
         """A one-line description of an image, from the cache when possible."""
@@ -453,7 +468,8 @@ class Line(Field):
 
 
 # ---------------------------------------------------------------- the menu
-KEYS = ' ↑↓ move   ←→ change   enter boot   e edit   g get kernel   s save   q quit '
+KEYS = (' ↑↓ move  ←→ change  enter boot  e edit  g kernel  w save-vm  x del-vm'
+        '  s default  q quit ')
 
 
 class Menu:
@@ -488,6 +504,14 @@ class Menu:
                  help='for benchmarking; empty means run until the guest exits'),
         ]
         self.by_key = {f.key: f for f in self.fields}
+        # Named VMs: a saved configuration you can give a name and reopen later.
+        # The selector is a row of its own, above the settings it stands for, and
+        # deliberately kept out of `self.fields` so it never joins a snapshot.
+        self.vms = self.probe.vms()
+        self.current_vm = None
+        self.vm_field = Pick(VM_KEY, 'Saved VM', self._vm_options(),
+                             help='←→ open a saved VM   w save this one   x delete it')
+        self.rows = [self.vm_field] + self.fields
         self.cursor = 0
         self.message = ''
         self.restore(self.probe.last())
@@ -518,6 +542,60 @@ class Menu:
 
     def snapshot(self):
         return {f.key: f.dump() for f in self.fields}
+
+    # ------------------------------------------------------------ named VMs
+    def _vm_summary(self, name):
+        """A one-line reminder of what a saved VM boots."""
+        s = self.vms.get(name) or {}
+        root = s.get('root')
+        if isinstance(root, (list, tuple)) and root and root[0]:
+            where = os.path.basename(root[0])
+        else:
+            where = 'no root filesystem'
+        return 'open "%s"  --  %s, %s MiB' % (name, where, s.get('mem', '?'))
+
+    def _vm_options(self):
+        opts = [(None, 'current settings (not a saved VM)')]
+        for name in sorted(self.vms):
+            opts.append((name, self._vm_summary(name)))
+        return opts
+
+    def _refresh_vms(self, select=None):
+        """Rebuild the selector after the set of saved VMs changed."""
+        self.vm_field.options = self._vm_options()
+        self.vm_field.index = 0
+        if select is not None:
+            self.vm_field.load(select)
+
+    def load_vm(self, name):
+        """Load a saved VM's settings into the menu.  -> a message."""
+        if name not in self.vms:
+            return ''
+        self.restore(self.vms[name])
+        self.current_vm = name
+        return 'opened saved VM %r' % name
+
+    def save_vm(self, name):
+        """Save the current settings as a named VM.  -> a message."""
+        name = (name or '').strip()
+        if not name:
+            return 'no name given -- nothing saved'
+        self.vms[name] = self.snapshot()
+        self.current_vm = name
+        self._refresh_vms(select=name)
+        self.probe.save(self.snapshot(), self.vms)
+        return 'saved VM %r -- it will be here next time' % name
+
+    def delete_vm(self, name):
+        """Forget a saved VM.  -> a message."""
+        if not name or name not in self.vms:
+            return 'no saved VM to delete -- select one with the arrows first'
+        del self.vms[name]
+        if self.current_vm == name:
+            self.current_vm = None
+        self._refresh_vms()
+        self.probe.save(self.snapshot(), self.vms)
+        return 'deleted VM %r' % name
 
     # ------------------------------------------------------------ result
     def argv(self):
@@ -592,6 +670,30 @@ def _edit(win, y, x, width, value):
         curses.curs_set(0)
 
 
+def _vm_stepped(menu, field):
+    """React when the arrows move across the Saved VM selector.  -> a message."""
+    if field is not menu.vm_field:
+        return ''
+    name = field.value
+    if name is None:
+        menu.current_vm = None
+        return ''
+    return menu.load_vm(name)
+
+
+def _prompt_name(win, menu):
+    """Ask for a VM name on the bottom line.  -> the text, or None if cancelled."""
+    h, w = win.getmaxyx()
+    label = '  save VM as: '
+    try:
+        win.addnstr(h - 3, 1, label.ljust(w - 2), w - 2, _pair(2))
+    except Exception:
+        pass
+    got = _edit(win, h - 3, 1 + len(label), min(30, max(4, w - len(label) - 3)),
+                menu.current_vm or '')
+    return None if got is None else got.strip()
+
+
 def _shell_out(win, fn):
     """Hand the terminal back, run fn on it, then restore the menu."""
     import curses
@@ -627,9 +729,9 @@ def _draw(win, menu):
     bold = curses.A_BOLD
     dim = curses.A_DIM
     win.addnstr(0, 0, TITLE.ljust(w), w - 1, bold | _pair(1))
-    labelw = max(len(f.label) for f in menu.fields) + 2
+    labelw = max(len(f.label) for f in menu.rows) + 2
     valuew = 22
-    for i, f in enumerate(menu.fields):
+    for i, f in enumerate(menu.rows):
         y = 2 + i
         if y >= h - 4:
             break
@@ -647,7 +749,7 @@ def _draw(win, menu):
         line = 'python3 -m pyvm ' + ' '.join(argv)
         win.addnstr(h - 4, 1, line[:w - 2], w - 2, dim)
     if h > 6:
-        note = menu.message or menu.fields[menu.cursor].help
+        note = menu.message or menu.rows[menu.cursor].help
         win.addnstr(h - 3, 1, note[:w - 2], w - 2,
                     _pair(2) if menu.message else dim)
     if h > 5:
@@ -672,15 +774,18 @@ def _loop(win, menu):
         except KeyboardInterrupt:
             return None
         menu.message = ''
-        f = menu.fields[menu.cursor]
+        f = menu.rows[menu.cursor]
         if c in (curses.KEY_UP, ord('k')):
-            menu.cursor = (menu.cursor - 1) % len(menu.fields)
+            menu.cursor = (menu.cursor - 1) % len(menu.rows)
         elif c in (curses.KEY_DOWN, ord('j'), 9):
-            menu.cursor = (menu.cursor + 1) % len(menu.fields)
+            menu.cursor = (menu.cursor + 1) % len(menu.rows)
         elif c in (curses.KEY_LEFT, ord('h')):
             f.step(-1)
+            menu.message = _vm_stepped(menu, f)
         elif c in (curses.KEY_RIGHT, ord('l'), ord(' ')):
-            if f.step(1) == 'edit':
+            stepped = f.step(1)
+            menu.message = _vm_stepped(menu, f)
+            if stepped == 'edit':
                 c = ord('e')
         elif c in (ord('q'), 27):
             return None
@@ -689,19 +794,25 @@ def _loop(win, menu):
             if bad:
                 menu.message = bad[0]
                 continue
-            menu.probe.save(menu.snapshot())
+            menu.probe.save(menu.snapshot(), menu.vms)
             return menu.argv()
         elif c in (ord('g'), ord('G')):
             image, note = _shell_out(win, lambda: get_kernel(menu.root))
             if image:
                 menu.rescan(select=image)
             menu.message = note
+        elif c in (ord('w'), ord('W')):
+            name = _prompt_name(win, menu)
+            if name is not None:
+                menu.message = menu.save_vm(name)
+        elif c in (ord('x'), ord('X')):
+            menu.message = menu.delete_vm(menu.vm_field.value)
         elif c == ord('s'):
-            menu.probe.save(menu.snapshot())
+            menu.probe.save(menu.snapshot(), menu.vms)
             menu.message = 'saved as the default for next time'
         if c == ord('e') and isinstance(f, Line):
             h, w = win.getmaxyx()
-            labelw = max(len(x.label) for x in menu.fields) + 2
+            labelw = max(len(x.label) for x in menu.rows) + 2
             got = _edit(win, 2 + menu.cursor, 1 + labelw, 22, f.value)
             if got is not None:
                 f.value = got
@@ -719,15 +830,15 @@ def text_menu(root='.'):
     menu = Menu(root)
     while True:
         print('\n%s\n' % TITLE)
-        for i, f in enumerate(menu.fields, 1):
+        for i, f in enumerate(menu.rows, 1):
             print('  %2d) %-20s %-24s %s' % (i, f.label, f.show(), f.detail(menu)[:40]))
         argv = menu.argv()
         print('\n  python3 -m pyvm %s' % (' '.join(argv) if argv else '(incomplete)'))
         for bad in menu.problems():
             print('  ! %s' % bad)
         try:
-            answer = input('\n  number to change, g for another kernel, '
-                           'Enter to boot, q to quit: ').strip()
+            answer = input('\n  number to change, g for another kernel, w to save a '
+                           'VM, x to delete one, Enter to boot, q to quit: ').strip()
         except (EOFError, KeyboardInterrupt):
             return None
         if answer.lower() in ('q', 'quit'):
@@ -739,14 +850,24 @@ def text_menu(root='.'):
             if note:
                 print('  %s' % note)
             continue
+        if answer.lower() == 'w':
+            try:
+                name = input('  save VM as (now %r): ' % (menu.current_vm or '')).strip()
+            except (EOFError, KeyboardInterrupt):
+                return None
+            print('  %s' % menu.save_vm(name or menu.current_vm or ''))
+            continue
+        if answer.lower() == 'x':
+            print('  %s' % menu.delete_vm(menu.vm_field.value))
+            continue
         if not answer:
             if menu.problems():
                 continue
-            menu.probe.save(menu.snapshot())
+            menu.probe.save(menu.snapshot(), menu.vms)
             return menu.argv()
-        if not answer.isdigit() or not 1 <= int(answer) <= len(menu.fields):
+        if not answer.isdigit() or not 1 <= int(answer) <= len(menu.rows):
             continue
-        f = menu.fields[int(answer) - 1]
+        f = menu.rows[int(answer) - 1]
         if isinstance(f, Line):
             try:
                 f.value = input('  %s (now %r): ' % (f.label, f.value)).strip()
@@ -762,6 +883,9 @@ def text_menu(root='.'):
                 return None
             if pick.isdigit() and 1 <= int(pick) <= len(f.options):
                 f.index = int(pick) - 1
+                note = _vm_stepped(menu, f)
+                if note:
+                    print('  %s' % note)
         else:
             f.step(1)
 

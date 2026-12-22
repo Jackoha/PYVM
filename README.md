@@ -169,6 +169,7 @@ python3 -m pyvm          # or: ./run.sh --menu,  or: python3 -m pyvm --menu
 ```
 pyvm  --  RISC-V RV64GC virtual machine in Python
 
+ Saved VM            alpine-box             open "alpine-box"  --  alpine.img, 512 MiB
  Kernel              Image                  Linux 6.1.74 #3 Oct  5, 4M
  Root filesystem     alpine.img             Alpine 3.20.10, ext4 disk, 512M  --  disk: ...
  Memory              256 MiB                256 MiB of guest RAM
@@ -181,7 +182,7 @@ pyvm  --  RISC-V RV64GC virtual machine in Python
  Stop after N insns  (no limit)
 
  python3 -m pyvm -k ./Image -d ./alpine.img -m 256 --net user
- ↑↓ move   ←→ change   enter boot   e edit   g get kernel   s save   q quit
+ ↑↓ move  ←→ change  enter boot  e edit  g kernel  w save-vm  x del-vm  s default  q quit
 ```
 
 It finds the kernels and root filesystems in the directory and says what each
@@ -199,6 +200,30 @@ limit -- is refused with a reason instead of failing after the screen clears.
 With arguments, or when stdin is not a terminal, pyvm behaves exactly as before,
 so scripts and the test suite are unaffected. `tests/test_launcher.py` covers
 the menu without needing a terminal.
+
+### Naming a VM, and reopening it
+
+Set a machine up the way you like it -- a kernel, a disk, how much RAM, which
+network -- then press **`w`** and give it a name. It joins the **`Saved VM`**
+row at the top of the menu, and from then on the arrows reopen it, restoring
+every setting at once; **`x`** forgets the one shown there. Saved VMs live in
+`.pyvm-launcher.json` next to the images, so they are still there next session:
+
+```
+ Saved VM   alpine-box   open "alpine-box"  --  alpine.img, 512 MiB
+```
+
+A saved VM is a *configuration*, not a frozen machine -- it remembers what to
+boot and how, not the contents of RAM. What it keeps between boots is therefore
+whatever its root filesystem keeps: point one at a disk image (`disk.img`,
+`alpine.img`, ...) and the files you created are still there when you reopen it;
+point one at an initramfs and only the settings return, because that root lives
+in RAM (see [Keeping your files](#keeping-your-files)). To keep two VMs
+truly independent, give each its own disk -- `tools/mkrootfs.py --ext4 work.img`
+makes another one.
+
+The same works without a terminal: `w`, `x` and a numbered `Saved VM` row are
+offered in the plain-text menu too.
 
 ### Choosing a Linux version, and fetching it
 
@@ -347,6 +372,10 @@ about. `tests/persist.py` checks all three.
 cannot alter it, and `tools/mkrootfs.py --ext4 disk.img --size 256` makes a
 bigger one. Note that `disk.img` is in `.gitignore`, so files you create inside
 the guest stay on your machine and are not pushed to GitHub.
+
+Once a machine boots the way you want, the menu can
+[name it and reopen it](#naming-a-vm-and-reopening-it) later -- the disk is what
+makes "reopen" mean your files are still there.
 
 To change a file *on* `disk.img` from the host, either boot the VM and edit it
 in the guest, or rebuild the image with `tools/mkrootfs.py` (pass `--dir DIR` to
