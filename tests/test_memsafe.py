@@ -15,6 +15,8 @@ import shutil
 import signal
 import stat
 import struct
+import time
+import threading
 import sys
 import tempfile
 import traceback
@@ -281,6 +283,19 @@ def t_trap_loop(tmp):
     finally:
         signal.alarm(0)
     assert 'limit' in m.halt_reason, m.halt_reason
+
+
+@test('clock: a busy guest sees real time, not one tick per instruction')
+def t_clock(tmp):
+    con = BufferConsole()
+    m = Machine(con, mem_mb=16)                 # realtime, as in normal use
+    m.phys_write(RAM_BASE, struct.pack('<I', 0x0000006F))       # j .
+    m.cpu.pc = RAM_BASE
+    t0 = time.monotonic()
+    threading.Timer(0.5, lambda: setattr(con, 'quit_requested', True)).start()
+    m.run()
+    host, guest = time.monotonic() - t0, m.cpu.mtime / 1e7
+    assert abs(host - guest) < 0.1, '%.2f s passed, the guest saw %.2f' % (host, guest)
 
 
 @test('engine: no load, store or fetch reaches outside guest RAM')

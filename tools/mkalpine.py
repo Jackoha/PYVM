@@ -267,7 +267,11 @@ CLAUDE_LAUNCHER = """#!/bin/sh
 export USE_BUILTIN_RIPGREP=0
 # Keep compiled bytecode on disk: compiling the 9 MB bundle dominates startup.
 export NODE_COMPILE_CACHE="${NODE_COMPILE_CACHE:-$HOME/.cache/node-compile}"
-exec node --require %s/pyvm-compat.cjs %s/cli.js "$@"
+# Node gives each address 500 ms to connect, then moves on to IPv6, which the VM
+# does not have.  While Claude Code starts it is too busy to notice in time that
+# IPv4 connected, and reports ETIMEDOUT.
+exec node --network-family-autoselection-attempt-timeout=30000 \\
+    --dns-result-order=ipv4first --require %s/pyvm-compat.cjs %s/cli.js "$@"
 """
 
 # Edge's Node no longer has buffer.SlowBuffer, which a JWT helper inside this

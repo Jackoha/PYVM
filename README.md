@@ -21,7 +21,7 @@ nothing beyond the standard library.
 | FPU | single + double precision; exact IEEE-754 rounding, all 5 rounding modes, accrued flags |
 | Harts | 1 |
 | Firmware | built-in SBI v1.0 implemented in Python (TIME, IPI, RFENCE, HSM, SRST, DBCN, legacy console), **or** a real M-mode firmware such as OpenSBI via `--bios` |
-| Timer | 10 MHz timebase; guest time advances 1 tick per instruction, and idle (WFI) periods are slept in real time |
+| Timer | 10 MHz timebase; the guest's clock follows the host's, and idle (WFI) periods are slept (`--no-realtime`: 1 tick per instruction, idle skipped) |
 | Network | virtio-net, with a NAT gateway (DHCP/DNS/ICMP/TCP/UDP, port forwarding) written in Python — or a host TAP device |
 
 ### Memory map / devices
