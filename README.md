@@ -78,7 +78,9 @@ The repository holds source only. The Linux tarball, `Image`, `busybox.static`,
 the kernel build); after that it boots straight away.
 
 Press **Ctrl-A then X** to quit the VM, or type `poweroff -f` in the guest.
-Ctrl-C goes to the guest (the terminal is put into raw mode).
+**Ctrl-A then S** freezes the running machine to a snapshot and keeps going -- see
+[Freezing a machine](#freezing-a-machine-snapshots). Ctrl-C goes to the guest
+(the terminal is put into raw mode).
 
 ## Adding your Linux 6.1.74
 
@@ -200,6 +202,22 @@ limit -- is refused with a reason instead of failing after the screen clears.
 With arguments, or when stdin is not a terminal, pyvm behaves exactly as before,
 so scripts and the test suite are unaffected. `tests/test_launcher.py` covers
 the menu without needing a terminal.
+
+### A desktop window
+
+If you would rather point and click, `python3 -m pyvm --gui` (or `./run.sh
+--gui`) opens a small window instead of the text menu -- styled, for the fun of
+it, after Claude:
+
+![the pyvm window](docs/gui.png)
+
+On the left you pick a kernel, a root filesystem, memory and networking and press
+**Boot**, or save the lot as a named VM; on the right every machine you have
+*frozen* is listed, and **Resume** thaws one. It is only a front end: choosing
+something closes the window and hands the same command line to pyvm, so the Linux
+console then runs in the terminal you launched from. It needs Tk (`python3-tk`)
+and a display; without either, pyvm quietly falls back to the text menu. The
+settings and named VMs are the very same ones the text menu uses.
 
 ### Naming a VM, and reopening it
 
@@ -383,6 +401,45 @@ graft in files you want to keep). Do **not** patch a used image with `debugfs`:
 once the guest has mounted it, ext4's journal can replay over edits made behind
 its back, silently undoing them. `mkrootfs.py` only uses `debugfs` on an image
 it has just created, whose journal is still empty.
+
+## Freezing a machine (snapshots)
+
+Keeping your *files* is one thing; keeping the whole **running machine** is
+another. Press **Ctrl-A then S** and pyvm freezes everything on the spot -- all
+of guest RAM, the CPU and its registers, every device, and a copy of the disk --
+into `.pyvm-snapshots/<name>/`, then carries straight on. Later, thaw it:
+
+```sh
+python3 -m pyvm --resume <name>      # or click Resume in the --gui window
+```
+
+and the guest picks up at the very next instruction. This is not a reboot and
+not a saved configuration: a program caught mid-run, a file that only ever lived
+in a RAM disk, a half-typed command -- all of it comes back, because the actual
+contents of memory were written to disk and read back.
+
+```
+root@pyvm:~# ./long-running-thing &
+root@pyvm:~# <Ctrl-A S>
+[pyvm] frozen as "snap-20261124-2213" -- resume it from the menu
+    ... quit, reboot your laptop, come back tomorrow ...
+$ python3 -m pyvm --resume snap-20261124-2213
+root@pyvm:~# jobs          # still running
+```
+
+A snapshot is self-contained: it carries its own copy of the disk, so resuming
+reads and writes *that* copy and never disturbs the image you booted from, and
+re-freezing updates it. What a snapshot cannot keep is the network -- the host
+sockets behind `--net user` are gone, so a resumed machine starts with a fresh
+NAT and any open connections are broken, exactly as if the cable had been
+unplugged and plugged back in. Everything inside the guest is untouched.
+
+Snapshots compress well (RAM is mostly zeros), but a big machine still makes a
+big file; delete the ones you are done with from the `--gui` window, or just
+`rm -r` their directories. `tests/test_snapshot.py` checks the save/restore is
+byte-exact, and `tests/snapshot_boot.py` proves the point end to end -- it boots
+Linux, writes a file that lives only in RAM, freezes, and finds it still there
+after thawing in a brand-new process.
 
 ## Installing software: `curl`, `apk` and friends
 
@@ -771,6 +828,14 @@ python3 tests/persist.py --kernel Image --disk disk.img
 # the boot menu, against a fake curses window: drawing, keys, the argv it builds
 python3 tests/test_launcher.py
 
+# the desktop window (skips itself where there is no display)
+python3 tests/test_gui.py
+
+# snapshots: byte-exact save/restore of RAM, registers and devices...
+python3 tests/test_snapshot.py
+# ...and the real thing: boot, write a RAM-only file, freeze, resume, find it
+python3 tests/snapshot_boot.py --kernel Image --initrd rootfs.cpio
+
 # busybox's applet table: that mkrootfs can still read it out of the binary,
 # that it refuses to guess, and that the links land in the image
 python3 tests/test_applets.py
@@ -789,12 +854,14 @@ pyvm/
   sbi.py         built-in SBI firmware
   machine.py     board: RAM, bus, device tree, image loading, main loop, idle
   fdt.py         device tree blob writer
-  console.py     host terminal <-> UART (raw mode, Ctrl-A X)
+  console.py     host terminal <-> UART (raw mode, Ctrl-A X quit, Ctrl-A S freeze)
+  snapshot.py    freeze/thaw a running machine: RAM + registers + devices + disk
   devices/       uart.py plic.py clint.py rtc.py testdev.py
                  virtio.py      shared virtio-mmio v2 transport (registers, virtqueues)
                  virtio_blk.py  block device  -> /dev/vda
                  virtio_net.py  network device -> eth0
   launcher.py    the boot menu: finds images, reads their versions, builds argv
+  gui.py         the --gui desktop window (Tk): same settings, plus Resume
   net/           slirp.py  user-mode NAT gateway: ARP, DHCP, DNS, ICMP, UDP, TCP
                  tap.py    host TAP device
                  frame.py  Ethernet/ARP/IPv4/ICMP/UDP/TCP headers and checksums
@@ -809,7 +876,8 @@ tools/
   mkalpine.py     build an Alpine riscv64 root filesystem with apk and curl,
                   resolving .apk dependencies from APKINDEX itself
 tests/            riscv-tests runner, Linux boot test, network stack test,
-                  disk persistence test, boot menu test
+                  disk persistence test, boot menu test, desktop launcher test,
+                  snapshot save/restore test + boot-freeze-resume test
 ```
 
 ## Limitations

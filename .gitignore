@@ -26,3 +26,4 @@ __pycache__/
 .DS_Store
 /.pyvm-launcher.json
 /.pyvm-kernels.json
+/.pyvm-snapshots/

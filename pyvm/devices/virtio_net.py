@@ -46,6 +46,19 @@ class VirtioNet(VirtioMMIO):
         if pending is not None:
             pending.clear()
 
+    def state(self):
+        s = super().state()
+        # In-flight receive frames are dropped across a snapshot, exactly as a
+        # real NIC would lose packets in transit; only the counters carry over.
+        s['stats'] = [self.rx_packets, self.tx_packets, self.rx_dropped, self.tx_dropped]
+        return s
+
+    def load_state(self, s):
+        super().load_state(s)
+        if 'stats' in s:
+            (self.rx_packets, self.tx_packets,
+             self.rx_dropped, self.tx_dropped) = s['stats']
+
     @property
     def hdr(self):
         """The virtio_net_hdr we prepend to incoming frames (all offloads off).

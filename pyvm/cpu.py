@@ -800,3 +800,42 @@ class CPU:
         lines.append('mip=%x mie=%x mideleg=%x medeleg=%x stvec=%x' %
                      (self.mip, self.mie, self.mideleg, self.medeleg, self.stvec))
         return '\n'.join(lines)
+
+    # ------------------------------------------------------------------ snapshot
+    # Every architectural scalar; the arrays and derived caches are handled apart.
+    _STATE_SCALARS = (
+        'pc', 'priv', 'fflags', 'frm', 'mstatus', 'medeleg', 'mideleg', 'mie', 'mip',
+        'mtvec', 'mscratch', 'mepc', 'mcause', 'mtval', 'stvec', 'sscratch', 'sepc',
+        'scause', 'stval', 'satp', 'mcounteren', 'scounteren', 'menvcfg', 'senvcfg',
+        'mcountinhibit', 'mtime', 'instret', 'stimecmp', 'reservation', 'wfi')
+
+    def state(self):
+        """Serialisable architectural state.  The TLBs, decoded-code pages and
+        memoryviews are rebuilt on restore, so they are deliberately absent."""
+        s = {k: getattr(self, k) for k in self._STATE_SCALARS}
+        s['x'] = list(self.x)
+        s['f'] = list(self.f)
+        s['pmpcfg'] = list(self.pmpcfg)
+        s['pmpaddr'] = list(self.pmpaddr)
+        s['has_sbi'] = self.sbi is not None
+        return s
+
+    def load_state(self, s):
+        """Restore state saved by `state()` into a fresh (un-run) CPU."""
+        for k in self._STATE_SCALARS:
+            setattr(self, k, s[k])
+        self.wfi = bool(self.wfi)
+        # Mutate the register lists in place: the decoder captured these exact
+        # list objects when it was built, so replacing them would leave it
+        # reading and writing an orphaned copy.
+        self.x[:] = s['x']
+        self.f[:] = s['f']
+        self.pmpcfg[:] = s['pmpcfg']
+        self.pmpaddr[:] = s['pmpaddr']
+        if s.get('has_sbi'):
+            from .sbi import SBI
+            self.sbi = SBI(self.m)
+        else:
+            self.sbi = None
+        self.flush_tlb()
+        self.update_tlbs()

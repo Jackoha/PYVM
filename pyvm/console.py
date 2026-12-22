@@ -2,7 +2,8 @@
 
 Input is read by a background thread (so the emulator never blocks on stdin).
 When stdin is a terminal it is switched to raw mode; press Ctrl-A then X to
-quit the VM (Ctrl-A Ctrl-A sends a literal Ctrl-A).
+quit the VM, or Ctrl-A then S to freeze it to a snapshot and carry on
+(Ctrl-A Ctrl-A sends a literal Ctrl-A).
 """
 
 import os
@@ -18,6 +19,7 @@ class Console:
         self.inq = deque()
         self.event = threading.Event()
         self.quit_requested = False
+        self.snapshot_requested = False
         self.fd = stdin_fd
         self.saved_tty = None
         self.tty = False
@@ -54,6 +56,10 @@ class Console:
                             self.quit_requested = True
                             self.event.set()
                             return
+                        if b in (ord('s'), ord('S')):
+                            self.snapshot_requested = True
+                            self.event.set()
+                            continue
                         if b != 1:
                             continue
                     elif b == 1:
@@ -115,6 +121,7 @@ class BufferConsole(Console):
         self.inq = deque()
         self.event = threading.Event()
         self.quit_requested = False
+        self.snapshot_requested = False
         self.tty = False
         self.saved_tty = None
 
