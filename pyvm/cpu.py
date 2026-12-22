@@ -38,6 +38,17 @@ IRQ_ORDER = (11, 3, 7, 9, 1, 5)          # MEI, MSI, MTI, SEI, SSI, STI
 
 PPN_MASK = (1 << 44) - 1
 CODE_STORE_LIMIT = 256          # slow-path stores before a code page is demoted to data
+
+# Host-side caches the guest can fill at will, so each has a ceiling.
+TLB_MAX = 1 << 16               # translations per TLB
+CODE_PAGES_MAX = 1 << 14        # decoded pages (~33 KiB of host memory each)
+
+# Physical memory protection.  Regions are multiples of a page, which the spec
+# allows and software detects by reading pmpaddr back; it means one TLB entry
+# never spans two different permissions.
+PMP_R, PMP_W, PMP_X, PMP_L = 1, 2, 4, 0x80
+PMP_TOR, PMP_NAPOT = 1, 3
+PMP_GRAIN = 10                  # log2(4096) - 2
 MISA = (2 << 62) | sum(1 << (ord(c) - ord('A')) for c in 'ACDFIMSU')
 
 CAUSE_NAMES = {
@@ -73,6 +84,7 @@ class CPU:
         self.mcountinhibit = 0
         self.pmpcfg = [0] * 16
         self.pmpaddr = [0] * 64
+        self.pmp_rules = []         # active entries: (lo, hi, permissions, locked)
         self.mtime = 0              # timer ticks
         self.instret = 0
         self.stimecmp = M64         # supervisor timer used by the built-in SBI
@@ -94,6 +106,7 @@ class CPU:
         self.tlb_sets = {}
         self.itlbs, self.rtlbs, self.wtlbs = [], [], []
         self.super_regions = {}
+        self.super_count = 0
         self.code_pages = {}
         self.itlb = self.rtlb = self.wtlb = None
         self.set_tlb_cells = None       # installed by the decoder
@@ -123,6 +136,7 @@ class CPU:
                 if pc >> 12 != vpn:
                     page = itlb.get(pc >> 12)
                     if page is None:
+                        pc &= M64           # falling off the top wraps to 0
                         page = self.fetch_page(pc)
                     vpn = pc >> 12
                 pc = page[pc & 4095](pc)
@@ -144,11 +158,13 @@ class CPU:
         rp = o >> 12
         pg = self.code_pages.get(rp)
         if pg is None:
+            if len(self.code_pages) >= CODE_PAGES_MAX:
+                self.drop_code()
             pg = self.new_code_page(rp)
             for d in self.wtlbs:        # stores to this page must now take the slow path
                 d.clear()
         vpn = pc >> 12
-        self.itlb[vpn] = pg
+        self._tlb_add(self.itlb, vpn, pg)
         if level:
             self._note_super(vpn, level)
         return pg
@@ -190,7 +206,20 @@ class CPU:
         for d in self.itlbs:
             d.clear()
 
+    def drop_code(self):
+        """Forget every decoded page (they are re-decoded on demand)."""
+        for pg in self.code_pages.values():
+            pg[:4096] = self.refetch_list
+        self.code_pages.clear()
+        for d in self.itlbs:
+            d.clear()
+
     # ------------------------------------------------------------------ TLB management
+    def _tlb_add(self, d, vpn, v):
+        if len(d) >= TLB_MAX:
+            self.flush_tlb()
+        d[vpn] = v
+
     def update_tlbs(self):
         """Select the TLB dicts matching the current privilege/mstatus."""
         priv = self.priv
@@ -224,6 +253,7 @@ class CPU:
             for d in self.tlb_sets.values():
                 d.clear()
             self.super_regions.clear()
+            self.super_count = 0
             return
         vpn = (va & M64) >> 12
         vpns = [vpn]
@@ -231,17 +261,88 @@ class CPU:
             lst = self.super_regions.pop((level, vpn >> (9 * level)), None)
             if lst:
                 vpns.extend(lst)
+                self.super_count -= len(lst)
         for d in self.tlb_sets.values():
             for v in vpns:
                 d.pop(v, None)
 
     def _note_super(self, vpn, level):
         key = (level, vpn >> (9 * level))
-        lst = self.super_regions.get(key)
-        if lst is None:
-            self.super_regions[key] = [vpn]
-        else:
-            lst.append(vpn)
+        known = self.super_regions.get(key)
+        if known is None:
+            known = self.super_regions[key] = set()
+        if vpn not in known:
+            if self.super_count >= 4 * TLB_MAX:
+                self.flush_tlb()            # drops the entry just added as well
+                return
+            known.add(vpn)
+            self.super_count += 1
+
+    # ------------------------------------------------------------------ PMP
+    def _pmp_cfg(self, i):
+        return (self.pmpcfg[(i >> 3) * 2] >> (8 * (i & 7))) & 0xFF
+
+    def pmp_write_cfg(self, idx, v):
+        """Write pmpcfg<idx> (eight entries).  Locked entries keep their value."""
+        old, new = self.pmpcfg[idx], 0
+        for k in range(8):
+            o, b = (old >> (8 * k)) & 0xFF, (v >> (8 * k)) & 0x9F
+            if o & PMP_L:
+                b = o
+            else:
+                if b & (PMP_R | PMP_W) == PMP_W:
+                    b &= ~PMP_W                     # write-only is reserved
+                if (b >> 3) & 3 == 2:
+                    b |= PMP_NAPOT << 3             # NA4 is finer than our grain
+            new |= b << (8 * k)
+        self.pmpcfg[idx] = new
+        self.pmp_update()
+
+    def pmp_write_addr(self, i, v):
+        if self._pmp_cfg(i) & PMP_L:
+            return
+        if i < 63:
+            nxt = self._pmp_cfg(i + 1)              # the base of a locked TOR region
+            if nxt & PMP_L and (nxt >> 3) & 3 == PMP_TOR:
+                return
+        self.pmpaddr[i] = v & ((1 << 54) - 1)
+        self.pmp_update()
+
+    def pmp_read_addr(self, i):
+        v = self.pmpaddr[i]
+        if self._pmp_cfg(i) & 0x10:                 # NAPOT: low bits read as ones
+            return v | ((1 << (PMP_GRAIN - 1)) - 1)
+        return v & ~((1 << PMP_GRAIN) - 1)
+
+    def pmp_update(self):
+        """Recompute the active rules; cached translations embed the old ones."""
+        rules = []
+        for i in range(64):
+            cfg = self._pmp_cfg(i)
+            mode = (cfg >> 3) & 3
+            if mode == PMP_TOR:
+                keep = ~((1 << PMP_GRAIN) - 1)
+                lo = (self.pmpaddr[i - 1] & keep) << 2 if i else 0
+                hi = (self.pmpaddr[i] & keep) << 2
+            elif mode == PMP_NAPOT:
+                v = self.pmpaddr[i] | ((1 << (PMP_GRAIN - 1)) - 1)
+                span = (v ^ (v + 1)) + 1            # 2 ** (trailing ones + 1)
+                lo = (v & ~(span - 1)) << 2
+                hi = lo + (span << 2)
+            else:
+                continue
+            rules.append((lo, hi, cfg & 7, bool(cfg & PMP_L)))
+        self.pmp_rules = rules
+        self.flush_tlb()
+
+    def pmp_allows(self, pa, need, priv):
+        """The lowest-numbered matching entry decides.  M-mode is bound only by
+        locked entries.  (With no entries at all nothing is restricted, which is
+        how the built-in SBI runs: its firmware is not in guest memory.)"""
+        for lo, hi, perm, locked in self.pmp_rules:
+            if lo <= pa < hi:
+                return (priv == 3 and not locked) or perm & need == need
+        return priv == 3
 
     # ------------------------------------------------------------------ MMU
     def translate(self, a, acc):
@@ -251,7 +352,10 @@ class CPU:
         if acc and priv == 3 and st & MPRV:
             priv = (st >> 11) & 3
         satp = self.satp
+        pmp = self.pmp_rules
         if priv == 3 or not satp:
+            if pmp and not self.pmp_allows(a, (PMP_X, PMP_R, PMP_W)[acc], priv):
+                raise Trap((1, 5, 7)[acc], a)
             return a, 0
         fault = 12 if acc == 0 else (13 if acc == 1 else 15)
         top = a >> 38
@@ -263,13 +367,18 @@ class CPU:
         level = 2
         while True:
             pte_addr = pt + (((a >> (12 + 9 * level)) & 511) << 3) - RAM_BASE
-            if pte_addr < 0 or pte_addr >= size:
-                raise Trap(1 if acc == 0 else (5 if acc == 1 else 7), a)
+            if pte_addr < 0 or pte_addr >= size or (
+                    pmp and not self.pmp_allows(pte_addr + RAM_BASE, PMP_R, 1)):
+                raise Trap((1, 5, 7)[acc], a)
             pte = mQ[pte_addr >> 3]
-            if not pte & 1 or (pte & 6) == 4:
+            # invalid, writable-but-unreadable, or using bits of extensions
+            # (Svnapot, Svpbmt) this hart does not have
+            if not pte & 1 or (pte & 6) == 4 or pte >> 54:
                 raise Trap(fault, a)
             if pte & 0xA:
                 break
+            if pte & 0xD0:                          # D, A, U are reserved here
+                raise Trap(fault, a)
             level -= 1
             if level < 0:
                 raise Trap(fault, a)
@@ -298,9 +407,14 @@ class CPU:
         if level and ppn & ((1 << (9 * level)) - 1):
             raise Trap(fault, a)                     # misaligned superpage
         if not pte & 0x40 or (acc == 2 and not pte & 0x80):
+            if pmp and not self.pmp_allows(pte_addr + RAM_BASE, PMP_W, 1):
+                raise Trap((1, 5, 7)[acc], a)
             pte |= 0x40 | (0x80 if acc == 2 else 0)  # hardware A/D update
             mQ[pte_addr >> 3] = pte
-        return (ppn << 12) | (a & ((1 << (12 + 9 * level)) - 1)), level
+        pa = (ppn << 12) | (a & ((1 << (12 + 9 * level)) - 1))
+        if pmp and not self.pmp_allows(pa, (PMP_X, PMP_R, PMP_W)[acc], priv):
+            raise Trap((1, 5, 7)[acc], a)
+        return pa, level
 
     # ------------------------------------------------------------------ slow memory paths
     def load_slow(self, a, size):
@@ -311,7 +425,7 @@ class CPU:
         o = pa - RAM_BASE
         if 0 <= o < self.ram_size:
             vpn = a >> 12
-            self.rtlb[vpn] = o - a
+            self._tlb_add(self.rtlb, vpn, o - a)
             if level:
                 self._note_super(vpn, level)
             if size == 8:
@@ -347,7 +461,7 @@ class CPU:
                     return
                 self.invalidate_code(rp)    # page is mostly data now: demote it
             vpn = a >> 12
-            self.wtlb[vpn] = o - a
+            self._tlb_add(self.wtlb, vpn, o - a)
             if level:
                 self._note_super(vpn, level)
             self._write_ram(o, size, v)
@@ -378,7 +492,7 @@ class CPU:
         if rp in self.code_pages:
             self.invalidate_code(rp)
         vpn = a >> 12
-        self.wtlb[vpn] = o - a
+        self._tlb_add(self.wtlb, vpn, o - a)
         if level:
             self._note_super(vpn, level)
         return o
@@ -765,17 +879,17 @@ class CPU:
 
         def pmpcfg(idx):
             def w(v, insn):
-                cpu.pmpcfg[idx] = v
-                return False
+                cpu.pmp_write_cfg(idx, v)
+                return True
             return (lambda insn: cpu.pmpcfg[idx]), w
         for i in range(0, 16, 2):
             c[0x3A0 + i] = pmpcfg(i)
 
         def pmpaddr(idx):
             def w(v, insn):
-                cpu.pmpaddr[idx] = v & ((1 << 54) - 1)
-                return False
-            return (lambda insn: cpu.pmpaddr[idx]), w
+                cpu.pmp_write_addr(idx, v)
+                return True
+            return (lambda insn: cpu.pmp_read_addr(idx)), w
         for i in range(64):
             c[0x3B0 + i] = pmpaddr(i)
 
@@ -837,5 +951,5 @@ class CPU:
             self.sbi = SBI(self.m)
         else:
             self.sbi = None
-        self.flush_tlb()
+        self.pmp_update()
         self.update_tlbs()

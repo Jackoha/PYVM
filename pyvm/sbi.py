@@ -24,6 +24,7 @@ EXT_DBCN = 0x4442434E
 SUPPORTED = {EXT_BASE, EXT_TIME, EXT_IPI, EXT_RFENCE, EXT_HSM, EXT_SRST, EXT_DBCN,
              0, 1, 2, 3, 4, 5, 6, 7, 8}
 
+DBCN_MAX = 1 << 16
 IMPL_ID = 0x5059   # "PY" (not a registered implementation id)
 
 
@@ -115,20 +116,25 @@ class SBI:
         if eid == EXT_DBCN:
             con = self.m.console
             if fid == 0:                          # console_write(len, addr_lo, addr_hi)
-                data = self.m.phys_read(a1 | (a2 << 32), a0)
-                if data is None:
+                # The address halves are XLEN bits each.  Writing less than was
+                # asked is allowed, and keeps the host-side copy small.
+                pa = a1 | (a2 << 64)
+                if not self.m.in_ram(pa, a0):
                     return ERR_INVALID_PARAM, 0
+                data = self.m.phys_read(pa, min(a0, DBCN_MAX))
                 con.write(data)
                 return SUCCESS, len(data)
             if fid == 1:                          # console_read
+                pa = a1 | (a2 << 64)
+                if not self.m.in_ram(pa, a0):
+                    return ERR_INVALID_PARAM, 0
                 out = bytearray()
                 while len(out) < a0:
                     b = con.getc()
                     if b is None:
                         break
                     out.append(b)
-                if not self.m.phys_write(a1 | (a2 << 32), bytes(out)):
-                    return ERR_INVALID_PARAM, 0
+                self.m.phys_write(pa, bytes(out))
                 return SUCCESS, len(out)
             if fid == 2:                          # console_write_byte
                 con.write(bytes((a0 & 0xFF,)))

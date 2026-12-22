@@ -41,6 +41,8 @@ RTO_MIN, RTO_MAX, RTX_MAX = 0.25, 8.0, 8
 TIME_WAIT = 5.0
 UDP_IDLE, DNS_IDLE, ICMP_IDLE = 120.0, 20.0, 30.0
 FRAG_TIMEOUT = 10.0
+FRAG_SLOTS = 32             # datagrams being reassembled at once
+MAX_FLOWS = 512             # host sockets in use (select() cannot go past 1024)
 RX_LIMIT = 512              # frames queued for the guest before we drop
 
 CONNECTING, SYN_SENT, SYN_RCVD, ESTABLISHED, DEAD = 0, 1, 2, 3, 4
@@ -202,7 +204,8 @@ class _Tcp:
         soff = frame.rel(self.irs, seq, self.rcv_nxt)
         if data:
             if soff <= self.rcv_nxt < soff + len(data):
-                chunk = data[self.rcv_nxt - soff:]
+                # keep only what fits the window: the guest may ignore it
+                chunk = data[self.rcv_nxt - soff:][:max(0, RCV_BUF - len(self.to_host))]
                 self.to_host += chunk
                 self.rcv_nxt += len(chunk)
                 self.flush_to_host()
@@ -671,8 +674,13 @@ class Slirp:
         for k, v in list(self.frags.items()):
             if now - v[0] > FRAG_TIMEOUT:
                 del self.frags[k]
+        if key not in self.frags and len(self.frags) >= FRAG_SLOTS:
+            del self.frags[next(iter(self.frags))]      # the oldest
         slot = self.frags.setdefault(key, [now, {}, None])
         slot[1][ip['off']] = bytes(ip['payload'])
+        if sum(map(len, slot[1].values())) > 0xFFFF:    # more than any datagram holds
+            del self.frags[key]
+            return None
         if not ip['mf']:
             slot[2] = ip['off'] + len(ip['payload'])
         if slot[2] is None:
@@ -716,6 +724,23 @@ class Slirp:
             return False
         return not self.restrict
 
+    def _room(self):
+        """May another host socket be opened?  Makes room by dropping the UDP or
+        ICMP flow closest to expiring, since those have no close of their own."""
+        if len(self.dead) >= MAX_FLOWS // 4:
+            return False                # let the I/O thread close those first
+        if len(self.tcp) + len(self.udp) + len(self.icmp) < MAX_FLOWS:
+            return True
+        idle = [c for t in (self.udp, self.icmp) for c in t.values()]
+        if not idle:
+            return False
+        c = min(idle, key=lambda c: c.expire)
+        if c.key in self.udp:
+            self.forget_udp(c)
+        else:
+            self.forget_icmp(c)
+        return True
+
     # ---------------------------------------------------------- UDP
     def _udp(self, src, dst, seg):
         u = frame.parse_udp(seg)
@@ -729,7 +754,7 @@ class Slirp:
         if c is not None:
             return c.send(data)
         target = self._l4_target(dst, dport)
-        if target is None:
+        if target is None or not self._room():
             return
         idle = DNS_IDLE if dst == self.dns_ip else UDP_IDLE
         try:
@@ -749,7 +774,7 @@ class Slirp:
                 key = k
                 break
         if key is None:
-            port = self._free_port(gport, self.udp)
+            port = self._free_port(gport, self.udp) if self._room() else None
             if port is None:
                 return
             key = (self.guest_ip, gport, self.host_ip, port)
@@ -776,6 +801,8 @@ class Slirp:
         key = (src, ident, dst)
         c = self.icmp.get(key)
         if c is None:
+            if not self._room():
+                return
             try:
                 sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, IPPROTO_ICMP)
                 sock.setblocking(False)
@@ -812,7 +839,7 @@ class Slirp:
         if (flags & (TH_SYN | TH_ACK)) != TH_SYN:
             return self._rst(key, seq, ack, flags, len(data))
         target = self._l4_target(dst, dport)
-        if target is None:
+        if target is None or not self._room():
             return self._rst(key, seq, ack, flags, len(data))
         try:
             sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -844,7 +871,7 @@ class Slirp:
 
     def open_to_guest(self, sock, gport):
         """A host connection arrived on a forwarded port: open one to the guest."""
-        port = self._free_port(gport, self.tcp)
+        port = self._free_port(gport, self.tcp) if self._room() else None
         if port is None:
             sock.close()
             return

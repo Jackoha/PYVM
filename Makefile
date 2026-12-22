@@ -20,6 +20,7 @@
 #   make test-persist                 check the disk keeps files across a reboot
 #   make test-snapshot                check freeze/thaw of RAM, registers, devices
 #   make test-snapshot-boot           boot, freeze a RAM-only file, resume, find it
+#   make test-memsafe                 check a hostile guest stays contained
 #   make test-applets                 check busybox's applet table can be read
 #   make boot-phases                  where a boot spends its instructions
 
@@ -33,7 +34,7 @@ NET     ?= user
 .PHONY: busybox rootfs kernel kernels get-kernel alpine apk \
 	run run-disk run-alpine \
 	test test-net test-slirp test-persist test-launcher test-gui test-snapshot \
-	test-snapshot-boot test-applets boot-phases
+	test-snapshot-boot test-memsafe test-applets boot-phases
 
 busybox: busybox.static
 busybox.static:
@@ -107,6 +108,9 @@ test-snapshot:
 
 test-snapshot-boot: $(IMAGE) rootfs.cpio
 	$(PYTHON) tests/snapshot_boot.py --kernel $(IMAGE) --initrd rootfs.cpio --mem $(MEM)
+
+test-memsafe:
+	$(PYTHON) tests/test_memsafe.py
 
 test-applets:
 	$(PYTHON) tests/test_applets.py

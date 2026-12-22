@@ -19,6 +19,7 @@ S64 = 1 << 63
 M32 = 0xFFFFFFFF
 HI32 = 0xFFFFFFFF00000000
 FS = 3 << 13            # mstatus.FS
+CACHE_MAX = 1 << 19     # distinct instruction words remembered
 
 
 def sx(v, bits):
@@ -538,7 +539,7 @@ def build(cpu):
                 return (pc + imm) & M64
         else:
             def h(pc):
-                x[rd] = pc + il
+                x[rd] = (pc + il) & M64
                 return (pc + imm) & M64
         return h
 
@@ -549,7 +550,7 @@ def build(cpu):
         else:
             def h(pc):
                 t = (x[a] + imm) & ME
-                x[rd] = pc + il
+                x[rd] = (pc + il) & M64
                 return t
         return h
 
@@ -1161,6 +1162,11 @@ def build(cpu):
     def decode(insn):
         h = cache.get(insn)
         if h is None:
+            if len(cache) >= CACHE_MAX:
+                # a guest can invent billions of instruction words; decoded
+                # pages hold references to handlers, so they have to go too
+                cache.clear()
+                cpu.drop_code()
             if (insn & 3) == 3:
                 h = decode32(insn)
             else:

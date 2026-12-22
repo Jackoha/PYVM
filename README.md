@@ -867,6 +867,9 @@ python3 tests/test_launcher.py
 # the desktop window (skips itself where there is no display)
 python3 tests/test_gui.py
 
+# a hostile guest: malformed virtqueues, PMP, resource exhaustion
+python3 tests/test_memsafe.py
+
 # snapshots: byte-exact save/restore of RAM, registers and devices...
 python3 tests/test_snapshot.py
 # ...and the real thing: boot, write a RAM-only file, freeze, resume, find it
@@ -916,10 +919,33 @@ tests/            riscv-tests runner, Linux boot test, network stack test,
                   snapshot save/restore test + boot-freeze-resume test
 ```
 
+## Memory isolation
+
+- **Guest from host.** Guest RAM is one `mmap`. Every guest address is translated
+  to an offset into it and range-checked before use; anything else goes to a
+  device's register handler or faults. There are no host pointers for a guest to
+  forge.
+- **Processes from each other and from the kernel.** The Sv39 page tables,
+  including the U, R/W/X and SUM/MXR rules, are checked when a translation is
+  first used. The software TLBs that cache the result are separate per privilege
+  level, and flushed on `satp` writes and `sfence.vma`.
+- **Kernel from firmware.** With the built-in SBI the firmware is Python code
+  outside guest memory. With `--bios`, PMP protects it.
+- **Devices.** Virtqueues are guest-written, so each descriptor is checked to lie
+  in guest RAM, chains cannot loop, and disk requests cannot pass the end of the
+  image. A driver that breaks the rules gets `DEVICE_NEEDS_RESET`.
+- **Host resources.** TLBs, decoded code, network buffers and sockets all have
+  ceilings, so a guest cannot exhaust the host through them.
+
+What this does not cover: pyvm runs as an ordinary process with your
+permissions, with no OS sandbox around it. With `--net user` the guest can reach
+services on the host's loopback through 10.0.2.2, unless `restrict=on`. Only
+resume snapshots you trust. `tests/test_memsafe.py` plays the hostile guest.
+
 ## Limitations
 
 - one hart; no SMP
-- PMP registers exist but are not enforced; no ASIDs; Sv39 only (Linux falls back
+- PMP is enforced at 4 KiB granularity; no ASIDs; Sv39 only (Linux falls back
   from Sv57/Sv48 automatically)
 - no vector (V), hypervisor (H), Svpbmt, Sstc or Zicbom extensions
 - virtio-net offers no checksum or segmentation offload, so throughput is bounded

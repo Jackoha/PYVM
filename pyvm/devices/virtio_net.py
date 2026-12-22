@@ -22,6 +22,7 @@ VIRTIO_NET_S_LINK_UP = 1
 
 RX, TX = 0, 1
 RX_LIMIT = 512                  # frames held for the guest before we drop
+TX_MAX = 1 << 16                # longest transmit accepted, header included
 
 
 class VirtioNet(VirtioMMIO):
@@ -81,6 +82,9 @@ class VirtioNet(VirtioMMIO):
     def handle(self, qi, descs):
         if qi != TX:
             return 0
+        if sum(n for _, n, w in descs if not w) > TX_MAX:
+            self.tx_dropped += 1
+            return 0
         data = b''.join(bytes(self._rd(a, n)) for a, n, w in descs if not w)
         hdr = len(self.hdr)
         if len(data) > hdr:
@@ -118,7 +122,7 @@ class VirtioNet(VirtioMMIO):
                 self.rx_dropped += 1
                 continue
             self.pending.append(f)
-        return self.flush_rx()
+        return self.guarded(self.flush_rx)
 
     def flush_rx(self):
         if not self.pending:
@@ -138,7 +142,7 @@ class VirtioNet(VirtioMMIO):
                 if not writable or n >= len(data):
                     continue
                 chunk = data[n:n + length]
-                self.m.phys_write(addr, chunk)
+                self._wr(addr, chunk)
                 n += len(chunk)
             if n < len(data):
                 self.rx_dropped += 1        # buffer too small: the driver discards it
