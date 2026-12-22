@@ -44,6 +44,17 @@ BRANCH = 'v3.20'
 ARCH = 'riscv64'
 DEFAULT_PKGS = ['curl', 'ca-certificates']
 
+# Claude Code, baked into the image (see --claude-code).  1.0.128 is the last
+# release that ships as a single bundled cli.js with no required dependencies, so
+# it runs under Node on any CPU; 2.x switched to a native binary built only for
+# x86-64/arm64, which cannot run on riscv64.  Node itself is packaged for riscv64
+# only on Alpine's rolling `edge`, so --claude-code builds from there.
+CLAUDE_CODE_VERSION = '1.0.128'
+CLAUDE_CODE_BRANCH = 'edge'
+CLAUDE_CODE_PKGS = ['nodejs', 'ripgrep', 'git']   # Node runs it; rg/git it expects to find
+NPM_REGISTRY = 'https://registry.npmjs.org'
+NODE_MODULES = 'usr/lib/node_modules/@anthropic-ai/claude-code'
+
 REPOSITORIES = """\
 {mirror}/{branch}/main
 {mirror}/{branch}/community
@@ -209,6 +220,74 @@ def install_packages(tree, names, mirror, branch, arch):
         data = fetch('%s/%s-%s.apk' % (p['repo'], name, ver), '%s %s' % (name, ver))
         extract_apk(data, tree)
     return pkgs
+
+
+def bake_claude_code(tree, version):
+    """Unpack the pure-JS Claude Code CLI into the image's global node_modules and
+    put `claude` on the PATH, so a freshly built image has it ready offline.
+
+    The npm package's `vendor/` tree -- ripgrep builds for other CPUs and a
+    JetBrains plugin, ~65 MiB and none of it riscv64 -- is dropped; the guest's
+    own `ripgrep` package does the searching instead.  `cli.js` is a single
+    bundle with no dependencies, so Node is all it needs -- plus a kernel with
+    madvise(), which linux/pyvm.config enables; without it V8 aborts."""
+    url = '%s/@anthropic-ai/claude-code/-/claude-code-%s.tgz' % (NPM_REGISTRY, version)
+    data = fetch(url, 'Claude Code %s from npm (~36 MiB)' % version, timeout=300)
+    kept = 0
+    with tarfile.open(fileobj=io.BytesIO(data), mode='r:gz') as t:
+        members = []
+        for m in t.getmembers():
+            if not m.name.startswith('package/'):
+                continue
+            rel = m.name[len('package/'):]
+            if not rel or rel == 'vendor' or rel.startswith('vendor/'):
+                continue                        # other-CPU binaries, the IDE plugin
+            m.name = NODE_MODULES + '/' + rel   # re-root under node_modules
+            members.append(m)
+            if m.isfile():
+                kept += 1
+        untar(t, tree, members)
+    cli = os.path.join(tree, NODE_MODULES, 'cli.js')
+    if not os.path.exists(cli):
+        raise SystemExit('Claude Code %s had no cli.js -- cannot bake it' % version)
+    os.chmod(cli, 0o755)
+    # A wrapper, not a bare symlink: Claude Code looks for its vendored ripgrep,
+    # which has no riscv64 build, unless told to use the one on the PATH.
+    root = '/' + NODE_MODULES
+    write(tree, NODE_MODULES + '/pyvm-compat.cjs', CLAUDE_COMPAT)
+    write(tree, 'usr/bin/claude', (CLAUDE_LAUNCHER % (root, root)).encode(), 0o755)
+    write(tree, 'etc/profile.d/claude-code.sh', CLAUDE_MOTD, 0o644)
+    sys.stderr.write('  baked Claude Code %s (%d files) -> /usr/bin/claude\n'
+                     % (version, kept))
+
+
+CLAUDE_LAUNCHER = """#!/bin/sh
+# There is no riscv64 build of the bundled ripgrep; use Alpine's.
+export USE_BUILTIN_RIPGREP=0
+# Keep compiled bytecode on disk: compiling the 9 MB bundle dominates startup.
+export NODE_COMPILE_CACHE="${NODE_COMPILE_CACHE:-$HOME/.cache/node-compile}"
+exec node --require %s/pyvm-compat.cjs %s/cli.js "$@"
+"""
+
+# Edge's Node no longer has buffer.SlowBuffer, which a JWT helper inside this
+# older bundle dereferences while loading.
+CLAUDE_COMPAT = b"""'use strict';
+const buffer = require('buffer');
+if (!buffer.SlowBuffer) {
+  const SlowBuffer = function (size) { return buffer.Buffer.allocUnsafeSlow(size); };
+  SlowBuffer.prototype = Object.create(buffer.Buffer.prototype);
+  buffer.SlowBuffer = SlowBuffer;
+}
+"""
+
+
+CLAUDE_MOTD = b"""# shown at login: how to get Claude Code going in the VM
+if [ -z "$ANTHROPIC_API_KEY" ] && [ ! -e "$HOME/.claude/.credentials.json" ]; then
+  echo 'Claude Code is installed.  Set a key and run it:'
+  echo '    export ANTHROPIC_API_KEY=sk-ant-...   # then:  claude'
+  echo '(needs --net user and about 2 GiB of RAM; starting takes half an hour)'
+fi
+"""
 
 
 def inside(member, path=None):
@@ -384,6 +463,13 @@ def main():
                    help='unpack .apk files directly instead of running apk through '
                         'qemu-user (apk will not record the packages)')
     p.add_argument('--dir', action='append', default=[], help='extra tree to graft in')
+    p.add_argument('--claude-code', action='store_true',
+                   help='bake Claude Code into the image: Node.js, ripgrep and git from '
+                        "Alpine edge, plus the CLI itself, with `claude` on the guest's "
+                        'PATH (implies --branch edge; needs an API key and networking to run)')
+    p.add_argument('--claude-code-version', default=CLAUDE_CODE_VERSION, metavar='V',
+                   help='which Claude Code to bake (default %s, the last pure-JS release; '
+                        '2.x is a native binary with no riscv64 build)' % CLAUDE_CODE_VERSION)
     p.add_argument('--branch', default=BRANCH)
     p.add_argument('--arch', default=ARCH)
     p.add_argument('--mirror', default=MIRROR)
@@ -392,7 +478,17 @@ def main():
         p.error('need --ext4, --cpio or --into')
     if a.into and (a.ext4 or a.cpio):
         p.error('--into builds nothing new, so it cannot be combined with --ext4/--cpio')
+    if a.claude_code and a.into:
+        p.error('--claude-code builds a fresh image; it cannot be combined with --into')
     a.pkg = [] if a.no_pkg else (a.pkg if a.pkg is not None else list(DEFAULT_PKGS))
+    if a.claude_code:
+        if a.branch == BRANCH:                  # left at the default: Node is edge-only
+            a.branch = CLAUDE_CODE_BRANCH
+            sys.stderr.write('  --claude-code: building from Alpine %s (Node.js is packaged '
+                             'for %s only there)\n' % (a.branch, a.arch))
+        for name in CLAUDE_CODE_PKGS:           # make sure the runtime it needs is present
+            if name not in a.pkg:
+                a.pkg.append(name)
     if a.into:
         if not a.pkg:
             p.error('--into needs at least one --pkg')
@@ -404,6 +500,8 @@ def main():
     try:
         sys.stderr.write('Building an Alpine %s %s root filesystem\n' % (a.branch, a.arch))
         pkgs = build_tree(tmp, a)
+        if a.claude_code:
+            bake_claude_code(tmp, a.claude_code_version)
         if a.cpio:
             w = CpioWriter()
             add_tree(w, tmp)
@@ -425,9 +523,12 @@ def main():
         shutil.rmtree(tmp, ignore_errors=True)
     if pkgs:
         print('preinstalled: %s' % ' '.join(sorted(p['P'][0] for p in pkgs)))
-    print('boot it with: python3 -m pyvm -k Image %s %s'
-          % ('-d' if a.ext4 else '-i', a.ext4 or a.cpio))
-    print('then inside the guest: apk update && apk add <package>')
+    print('boot it with: python3 -m pyvm -k Image %s %s%s'
+          % ('-d' if a.ext4 else '-i', a.ext4 or a.cpio, ' -m 2048' if a.claude_code else ''))
+    if a.claude_code:
+        print('then inside the guest: export ANTHROPIC_API_KEY=sk-ant-... && claude')
+    else:
+        print('then inside the guest: apk update && apk add <package>')
 
 
 if __name__ == '__main__':

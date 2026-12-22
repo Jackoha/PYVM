@@ -9,6 +9,7 @@
 #   make run                          boot Image + rootfs.cpio
 #   make run-disk                     boot Image with disk.img as the root filesystem
 #   make alpine                       build alpine.img (Alpine Linux: apk, curl)
+#   make claude                       build claude.img (Alpine edge + Node + Claude Code)
 #   make apk PKG="htop jq"            install packages into alpine.img from the HOST
 #                                     (seconds, instead of minutes inside the VM)
 #   make run-alpine                   boot Alpine (a package manager in the guest)
@@ -63,6 +64,11 @@ get-kernel:
 alpine: alpine.img
 alpine.img: tools/mkalpine.py tools/mkrootfs.py
 	$(PYTHON) tools/mkalpine.py --ext4 $@ --size 512
+
+# Alpine edge with Node.js and Claude Code baked in (just `claude` once booted).
+claude: claude.img
+claude.img: tools/mkalpine.py tools/mkrootfs.py
+	$(PYTHON) tools/mkalpine.py --ext4 $@ --size 1024 --claude-code
 
 # Installing inside the guest takes minutes; doing it out here takes seconds.
 apk: alpine.img

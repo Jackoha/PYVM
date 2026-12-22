@@ -428,9 +428,10 @@ root@pyvm:~# jobs          # still running
 ```
 
 A snapshot is self-contained: it carries its own copy of the disk, so resuming
-reads and writes *that* copy and never disturbs the image you booted from, and
-re-freezing updates it. What a snapshot cannot keep is the network -- the host
-sockets behind `--net user` are gone, so a resumed machine starts with a fresh
+never disturbs the image you booted from. It is also immutable: every resume
+starts again from the disk as it was frozen, so **anything you write after
+resuming is lost unless you freeze again** (which makes a new snapshot). What a
+snapshot cannot keep is the network -- the host sockets behind `--net user` are gone, so a resumed machine starts with a fresh
 NAT and any open connections are broken, exactly as if the cable had been
 unplugged and plugged back in. Everything inside the guest is untouched.
 
@@ -573,6 +574,41 @@ of your own.
 Both are ordinary pyvm disks, so `--disk-ro`, `--net` and everything else work
 the same way. Neither image is in git (`.gitignore`); `run.sh` and
 `tools/mkalpine.py` rebuild them.
+
+### Claude Code, baked in
+
+`mkalpine.py` can bake **Claude Code** into an image, so the machine boots with
+`claude` already on its PATH:
+
+```sh
+make claude                 # builds claude.img, then:
+python3 -m pyvm -k Image -d claude.img -m 2048 --net user
+```
+```
+pyvm:~# export ANTHROPIC_API_KEY=sk-ant-...
+pyvm:~# claude
+```
+
+**Expect to wait.** It runs, at about 3 MIPS: `claude --version` took 36 minutes
+the first time and 30 after that, and `claude -p` 39 minutes to get as far as
+rejecting a missing key. A conversation with a real key has not been tested, and
+network timeouts may get in the way at this speed. [Freezing the
+machine](#freezing-a-machine-snapshots) once `claude` is up saves repeating the
+startup, though connections open at that moment are lost.
+
+What `--claude-code` does, and why:
+
+- It builds from Alpine **edge**, where Node.js is packaged for riscv64, and adds
+  `ripgrep` and `git`.
+- It installs Claude Code **1.0.128**. Version 2.x is a native binary with no
+  riscv64 build; 1.0.128 is the last 1.x release, a single JavaScript bundle.
+- The `claude` launcher uses Alpine's `rg` (the bundled one has no riscv64
+  build), keeps Node's compile cache on disk, and preloads a small shim for
+  `buffer.SlowBuffer`, which edge's Node has removed and this release needs.
+- The kernel needs `CONFIG_ADVISE_SYSCALLS`, now set in `linux/pyvm.config`.
+  Without `madvise()` V8 aborts with `Check failed: 0 == ret`, so **an `Image`
+  built before this was added must be rebuilt**; `./run.sh` does so when it sees
+  the config is newer.
 
 ## Networking
 
