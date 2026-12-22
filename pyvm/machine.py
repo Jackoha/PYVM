@@ -125,18 +125,23 @@ class Machine:
                 return True
         return False
 
-    def phys_read(self, pa, n):
+    def in_ram(self, pa, n):
+        """Is [pa, pa + n) entirely guest RAM?"""
         o = pa - RAM_BASE
-        if o < 0 or o + n > self.ram_size:
+        return o >= 0 and n >= 0 and o + n <= self.ram_size
+
+    def phys_read(self, pa, n):
+        if not self.in_ram(pa, n):
             return None
+        o = pa - RAM_BASE
         return self.ram[o:o + n]
 
     def phys_write(self, pa, data):
         """DMA-style write into guest RAM (keeps the decoded-code cache coherent)."""
         n = len(data)
-        o = pa - RAM_BASE
-        if o < 0 or o + n > self.ram_size:
+        if not self.in_ram(pa, n):
             return False
+        o = pa - RAM_BASE
         if n:
             self.ram[o:o + n] = data
             cp = self.cpu.code_pages
@@ -283,6 +288,8 @@ class Machine:
             segs = [(o, v, v - vlo + lo, f, m) for o, v, p, f, m in segs]
             hi = max(s[2] + s[4] for s in segs)
         for off, vaddr, paddr, filesz, memsz in segs:
+            if filesz > memsz or memsz > self.ram_size:
+                raise VMError('ELF segment at %#x does not fit in RAM' % paddr)
             self.load_bytes(paddr + bias, data[off:off + filesz] + bytes(memsz - filesz))
         return entry_pa, hi + bias, self._elf_symbols(data, shoff, shentsize, shnum)
 
@@ -357,6 +364,8 @@ class Machine:
         cpu = self.cpu
         entry, _, syms = self.load_kernel(image, RAM_BASE)
         if 'tohost' in syms:
+            if not self.in_ram(syms['tohost'], 8):
+                raise VMError('tohost is not in RAM')
             self.htif = (syms['tohost'], syms.get('fromhost'))
         cpu.priv = 3
         cpu.pc = entry
@@ -493,7 +502,7 @@ class Machine:
         if dev == 0 and cmd == 0:
             if payload & 1:
                 raise Halt(payload >> 1, 'htif exit')
-            args = struct.unpack('<8Q', self.phys_read(payload, 64))
+            args = struct.unpack('<8Q', self.phys_read(payload, 64) or bytes(64))
             ret = -1
             if args[0] == 64:                          # write(fd, buf, len)
                 data = self.phys_read(args[2], args[3])

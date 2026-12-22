@@ -66,7 +66,11 @@ def save(machine, name, root='.', net_spec='', kernel='', note=''):
     final = _dir(root, name)
     tmp = final + '.part'
     shutil.rmtree(tmp, ignore_errors=True)
-    os.makedirs(tmp, exist_ok=True)
+    # Guest RAM holds whatever the guest had in memory -- keys, passwords -- so
+    # nobody else on the host may read it.
+    os.makedirs(snap_root(root), mode=0o700, exist_ok=True)
+    os.chmod(snap_root(root), 0o700)
+    os.mkdir(tmp, 0o700)
 
     disk = getattr(machine, 'disk', None)
     disk_path = getattr(disk, 'path', None) if disk is not None else None
@@ -162,10 +166,10 @@ def restore_into(machine, root, name):
     """Load this snapshot's RAM and registers into a freshly built Machine."""
     d = _dir(root, name)
     with gzip.open(os.path.join(d, 'ram.gz'), 'rb') as g:
-        data = g.read()
+        data = g.read(machine.ram_size + 1)      # never inflate more than fits
     if len(data) != machine.ram_size:
-        raise ValueError('snapshot RAM is %d bytes, machine has %d'
-                         % (len(data), machine.ram_size))
+        raise ValueError('snapshot RAM does not match the machine (%d bytes)'
+                         % machine.ram_size)
     machine.ram[:] = data
     with open(os.path.join(d, 'state.json')) as f:
         machine.apply_state(json.load(f))

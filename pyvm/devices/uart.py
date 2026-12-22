@@ -3,6 +3,7 @@
 from collections import deque
 
 LSR_DR, LSR_THRE, LSR_TEMT = 0x01, 0x20, 0x40
+FIFO = 16
 
 
 class UART16550:
@@ -72,8 +73,9 @@ class UART16550:
             if dlab:
                 self.dll = v
                 return
-            if self.mcr & 0x10:
-                self.rx.append(v)
+            if self.mcr & 0x10:              # loopback; a full FIFO overruns
+                if len(self.rx) < FIFO:
+                    self.rx.append(v)
             else:
                 self.m.console.write(bytes((v,)))
             self.thr_pending = True
@@ -112,9 +114,9 @@ class UART16550:
 
     # ------------------------------------------------------------------ host side
     def poll(self, console):
-        if len(self.rx) >= 16 or not console.has_input():
+        if len(self.rx) >= FIFO or not console.has_input():
             return
-        while len(self.rx) < 16:
+        while len(self.rx) < FIFO:
             b = console.getc()
             if b is None:
                 break

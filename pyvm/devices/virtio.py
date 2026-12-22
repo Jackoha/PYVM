@@ -17,6 +17,14 @@ MAGIC = 0x74726976          # "virt"
 VENDOR = 0x554D4551         # "QEMU" -- what Linux expects from a virtio-mmio board
 
 S_ACK, S_DRIVER, S_DRIVER_OK, S_FEATURES_OK = 1, 2, 4, 8
+S_NEEDS_RESET = 0x40
+
+
+class VirtioError(Exception):
+    """The driver broke the rules (bad address, looping descriptors, ...).
+
+    Everything in a virtqueue is written by the guest, so none of it is
+    trusted; the device stops and asks to be reset, and the VM carries on."""
 
 
 class Virtqueue:
@@ -139,7 +147,7 @@ class VirtioMMIO:
             q.ready = v & 1
         elif off == 0x50:
             if v < self.num_queues and self.queues[v].ready:
-                self.kick(v)
+                self.guarded(self.kick, v)
         elif off == 0x64:
             self.int_status &= ~v
             self.m.plic.set_irq(self.irq, bool(self.int_status))
@@ -149,7 +157,7 @@ class VirtioMMIO:
             else:
                 self.status = v
                 if v & S_DRIVER_OK:
-                    self.driver_ok()
+                    self.guarded(self.driver_ok)
         elif off == 0x80:
             q.desc = (q.desc & ~0xFFFFFFFF) | v
         elif off == 0x84:
@@ -167,8 +175,12 @@ class VirtioMMIO:
     def _rd(self, pa, n):
         data = self.m.phys_read(pa, n)
         if data is None:
-            raise IOError('virtio: bad guest address %#x' % pa)
+            raise VirtioError('bad guest address %#x' % pa)
         return data
+
+    def _wr(self, pa, data):
+        if not self.m.phys_write(pa, data):
+            raise VirtioError('bad guest address %#x' % pa)
 
     def next_head(self, q):
         """Take the next descriptor chain the driver made available, or None."""
@@ -177,30 +189,42 @@ class VirtioMMIO:
         avail_idx = struct.unpack('<H', self._rd(q.avail + 2, 2))[0]
         if q.last_avail == avail_idx:
             return None
+        if (avail_idx - q.last_avail) & 0xFFFF > q.num:
+            raise VirtioError('available index ran ahead of the ring')
         slot = q.last_avail % q.num
         head = struct.unpack('<H', self._rd(q.avail + 4 + 2 * slot, 2))[0]
         q.last_avail = (q.last_avail + 1) & 0xFFFF
         return head
 
     def chain(self, q, head):
-        """Walk a descriptor chain -> [(addr, len, device_writable), ...]."""
+        """Walk a descriptor chain -> [(addr, len, device_writable), ...].
+
+        Every buffer returned lies entirely within guest RAM."""
         descs = []
         table, idx, limit = q.desc, head, q.num
+        indirect = False
         while True:
+            if idx >= limit or len(descs) >= limit:
+                raise VirtioError('descriptor chain leaves its table or loops')
             addr, length, flags, nxt = struct.unpack('<QIHH', self._rd(table + 16 * idx, 16))
             if flags & DESC_INDIRECT:
+                if indirect or flags & DESC_NEXT:
+                    raise VirtioError('nested indirect descriptor')
+                indirect = True
                 table, idx, limit = addr, 0, length // 16
                 continue
+            if not self.m.in_ram(addr, length):
+                raise VirtioError('buffer %#x+%#x is not guest RAM' % (addr, length))
             descs.append((addr, length, flags & DESC_WRITE))
-            if not flags & DESC_NEXT or len(descs) > limit + 1:
+            if not flags & DESC_NEXT:
                 return descs
             idx = nxt
 
     def push_used(self, q, head, written):
         used_idx = struct.unpack('<H', self._rd(q.used + 2, 2))[0]
         elem = q.used + 4 + 8 * (used_idx % q.num)
-        self.m.phys_write(elem, struct.pack('<II', head, written))
-        self.m.phys_write(q.used + 2, struct.pack('<H', (used_idx + 1) & 0xFFFF))
+        self._wr(elem, struct.pack('<II', head, written))
+        self._wr(q.used + 2, struct.pack('<H', (used_idx + 1) & 0xFFFF))
 
     def notify(self, q):
         """Raise the used-buffer interrupt unless the driver asked us not to."""
@@ -214,6 +238,17 @@ class VirtioMMIO:
         self.int_status |= INT_CONFIG
         self.m.plic.set_irq(self.irq, True)
 
+    def guarded(self, fn, *args):
+        """Run device work that reads guest-controlled structures."""
+        try:
+            return fn(*args)
+        except VirtioError:
+            for q in self.queues:
+                q.ready = 0
+            self.status |= S_NEEDS_RESET
+            self.config_changed()
+            return 0
+
     # ------------------------------------------------------------------ device side
     def driver_ok(self):
         """The driver finished initialisation (status DRIVER_OK)."""
@@ -226,7 +261,9 @@ class VirtioMMIO:
         """Handle every chain currently available on queue `qi`."""
         q = self.queues[qi]
         used = False
-        while True:
+        # At most one ring's worth per kick: the rings live in guest RAM, and a
+        # guest that overlaps them could otherwise feed this loop for ever.
+        for _ in range(q.num):
             head = self.next_head(q)
             if head is None:
                 break
