@@ -13,6 +13,7 @@
 /disk.img
 /alpine.img
 /alpine.cpio
+/claude.img
 
 # Packet captures from --net-dump
 *.pcap
