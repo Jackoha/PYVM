@@ -3,6 +3,7 @@
 import os
 import struct
 
+from ..errors import VMError
 from .virtio import VirtioMMIO, VirtioError, VIRTIO_F_VERSION_1
 
 VIRTIO_BLK_F_RO = 1 << 5
@@ -21,7 +22,10 @@ class VirtioBlock(VirtioMMIO):
         super().__init__(machine, irq)
         self.readonly = readonly
         self.path = path
-        self.fd = os.open(path, os.O_RDONLY if readonly else os.O_RDWR)
+        try:
+            self.fd = os.open(path, os.O_RDONLY if readonly else os.O_RDWR)
+        except OSError as e:
+            raise VMError('cannot open disk image %r: %s' % (path, e.strerror))
         self.capacity = os.fstat(self.fd).st_size // 512
         self.features = VIRTIO_F_VERSION_1 | VIRTIO_BLK_F_FLUSH
         if readonly:

@@ -15,8 +15,7 @@ interrupted download or a failed build costs nothing:
     linux-<version>/         extracted
     Image-<version>          built by tools/build_linux.sh (same config as Image)
 
-The boot menu (`python3 -m pyvm`) drives this with `g`, so a new version can be
-fetched, built and booted without leaving it.
+The pyvm window offers the new image the next time it opens.
 
 What counts as available is not guessed at: kernel.org publishes one
 `sha256sums.asc` per series directory listing every tarball in it, so a
@@ -467,7 +466,7 @@ def main(argv=None):
                    help='show what kernel.org offers; with a series (--list 6.6) '
                         'show every release in it')
     p.add_argument('--json', action='store_true',
-                   help='with --list, print the list as JSON (the boot menu uses this)')
+                   help='with --list, print the list as JSON (for scripts)')
     p.add_argument('--no-cache', action='store_true',
                    help="re-read kernel.org's checksum list instead of the day-old "
                         'copy in .pyvm-kernels.json')

@@ -1,26 +1,17 @@
-"""Boot menu: choose what to run before the virtual machine starts.
+"""What there is to boot, and the settings chosen for it.
 
-`python3 -m pyvm` with no arguments (on a terminal) opens this instead of
-printing a usage error, so the VM is usable without remembering flags.  It finds
-the kernels and root filesystems lying around, reads the Linux version out of
-each kernel and the distribution out of each disk image, and hands the choice
-back to the command line parser as an ordinary argument list -- the flags stay
-the single source of truth, the menu is only a front end for them.
-
-`g` fetches another Linux version: the menu steps out of curses, asks
-tools/get_kernel.py what kernel.org is publishing -- the current releases, or
-every release in a series you name -- then downloads and builds the version
-chosen and comes back with the new image selected.
+This is the model behind the window in gui.py.  It finds the kernels and root
+filesystems lying around, reads the Linux version out of each kernel and the
+distribution out of each disk image, and turns a choice into an ordinary
+argument list for the command line parser.
 
 Probing an image costs a `debugfs` call, so results are cached in
 `.pyvm-launcher.json` next to the images, together with the last choice made.
 
-The same file keeps *named VMs*: press `w` to save the current choice under a
-name, and it joins the `Saved VM` row at the top of the menu, where the arrows
-reopen it next time -- settings and all.  A VM is only a saved configuration, so
-what it remembers between boots is whatever its root filesystem remembers: name
-one that boots a disk image and your files are still there; name one on an
-initramfs and only the settings come back.
+The same file keeps *named VMs*.  A named VM is only a saved configuration, so
+what it remembers between boots is whatever its root filesystem remembers: one
+that boots a disk image still has your files, one on an initramfs only its
+settings.  (A machine frozen while running is a snapshot: see snapshot.py.)
 """
 
 import json
@@ -29,8 +20,6 @@ import re
 import shutil
 import struct
 import subprocess
-import sys
-import time
 
 CONFIG = '.pyvm-launcher.json'
 VM_KEY = '__vm__'          # the Saved VM selector's key; never part of a snapshot
@@ -217,180 +206,13 @@ def discover(root='.'):
     return kernels, roots
 
 
-# ------------------------------------------------------------- fetching kernels
-def _tool(name):
-    """A script in the project's tools/ directory, next to this package."""
-    here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    return os.path.join(here, 'tools', name)
-
-
-def _ask_get_kernel(args, root, timeout):
-    """Run tools/get_kernel.py for JSON.  -> (parsed, error)."""
-    try:
-        p = subprocess.run([sys.executable, _tool('get_kernel.py')] + args
-                           + ['--json', '--root', root],
-                           capture_output=True, timeout=timeout)
-    except (OSError, subprocess.SubprocessError) as e:
-        return None, str(e)
-    if p.returncode != 0:
-        err = p.stderr.decode('utf-8', 'replace').strip().splitlines()
-        return None, err[0] if err else 'tools/get_kernel.py failed'
-    try:
-        return json.loads(p.stdout.decode('utf-8', 'replace')), None
-    except ValueError:
-        return None, 'tools/get_kernel.py printed something unexpected'
-
-
-def kernel_versions(root='.', timeout=180):
-    """The releases kernel.org is publishing now.  -> (rows, error)."""
-    got, err = _ask_get_kernel(['--list'], root, timeout)
-    if err:
-        return [], err
-    return got.get('releases', []), None
-
-
-def kernel_series(spec, root='.', timeout=300):
-    """Every fetchable release in one series, newest first.  -> (list, error)."""
-    got, err = _ask_get_kernel(['--list', spec], root, timeout)
-    if err:
-        return [], err
-    return got.get('versions', []), None
-
-
-SERIES_RE = re.compile(r'\d+(\.\d+)?\Z')
-SERIES_LIMIT = 60          # a series can hold ~200 releases; show the newest
-
-
-def _ask(prompt):
-    try:
-        return input(prompt).strip()
-    except (EOFError, KeyboardInterrupt):
-        return None
-
-
-def _series_of(version):
-    return '.'.join(version.split('.')[:2])
-
-
-def choose_in_series(spec, root='.'):
-    """List every fetchable release in a series and pick one.  -> version/None."""
-    print('\n  Asking kernel.org for every %s release...' % spec)
-    versions, err = kernel_series(spec, root)
-    if err:
-        print('  kernel.org: %s' % err)
-        return None
-    if not versions:
-        print('  kernel.org has no releases in %s' % spec)
-        return None
-    print('\n  Linux %s -- %d releases, newest first:\n' % (spec, len(versions)))
-    for i in range(0, min(len(versions), SERIES_LIMIT), 5):
-        print('  ' + '  '.join('%4d) %-8s' % (i + j + 1, v)
-                               for j, v in enumerate(versions[i:i + 5])).rstrip())
-    if len(versions) > SERIES_LIMIT:
-        print('        (and %d older, back to %s -- type the one you want)'
-              % (len(versions) - SERIES_LIMIT, versions[-1]))
-    while True:
-        answer = _ask('\n  number, version, or Enter to go back: ')
-        if not answer:
-            return None
-        if answer.isdigit() and 1 <= int(answer) <= len(versions):
-            return versions[int(answer) - 1]
-        if answer.lstrip('vV') in versions:
-            return answer.lstrip('vV')
-        print('  %r is not one of the %s releases above' % (answer, spec))
-
-
-def choose_version(root='.'):
-    """Ask which Linux version to fetch.  -> a version string, or None."""
-    print('\n  Asking kernel.org which versions it has...')
-    rows, err = kernel_versions(root)
-    if err:
-        print('  kernel.org: %s' % err)
-        return None
-    usable = [r for r in rows if r.get('usable')]
-    if not usable:
-        print('  kernel.org listed no installable version')
-        return None
-    print('\n  Linux versions kernel.org is publishing:\n')
-    for i, r in enumerate(usable, 1):
-        notes = ' '.join(x for x in ('(end of life)' if r['eol'] else '',
-                                     '(built here already)' if r['installed'] else '')
-                         if x)
-        print('    %2d) %-12s %-10s %-11s %s'
-              % (i, r['version'], r['moniker'], r['date'], notes))
-    series = sorted({_series_of(r['version']) for r in usable},
-                    key=lambda v: [int(x) for x in v.split('.')], reverse=True)
-    print('\n  Those are only the newest of each series.  Type a series to see'
-          '\n  every release in it: %s -- or an older one (6.4, 5.4, ...).'
-          % ', '.join(series))
-    while True:
-        answer = _ask('\n  number, version, series, or Enter to go back: ')
-        if not answer:
-            return None
-        if answer.isdigit() and 1 <= int(answer) <= len(usable):
-            return usable[int(answer) - 1]['version']
-        spec = answer.lstrip('vV')
-        if SERIES_RE.match(spec):              # 6.6 or 6: a series, not a release
-            picked = choose_in_series(spec, root)
-            if picked:
-                return picked
-            continue
-        return spec
-
-
-def get_kernel(root='.'):
-    """Choose a Linux version, download and build it.  -> (image path, message).
-
-    This runs on the real terminal rather than inside the menu: fetching
-    ~140 MB and building a kernel takes minutes and prints a great deal, and
-    none of that belongs in a curses window.
-    """
-    if not os.path.exists(_tool('get_kernel.py')):
-        return None, 'tools/get_kernel.py is missing'
-    version = choose_version(root)
-    if not version:
-        return None, ''
-    print()
-    try:
-        r = subprocess.run([sys.executable, _tool('get_kernel.py'), version,
-                            '--root', root])
-    except KeyboardInterrupt:
-        return None, 'interrupted'
-    if r.returncode != 0:
-        _pause('  Linux %s was not built -- the output above says why.' % version)
-        return None, 'could not build Linux %s' % version
-    image = os.path.join(root, 'Image-%s' % version)
-    if not os.path.exists(image):
-        return None, 'the build finished but %s is not there' % os.path.basename(image)
-    _pause('  Linux %s is ready.' % version)
-    return image, 'Linux %s built, and selected above' % version
-
-
-def _pause(text):
-    try:
-        input('\n%s  Press Enter to go back to the menu. ' % text)
-    except (EOFError, KeyboardInterrupt):
-        pass
-
-
 # ---------------------------------------------------------------- settings model
-class Field:
-    """One row of the menu.  `key` names it in the saved configuration."""
+class Pick:
+    """One setting: a list of (value, detail) pairs and the one chosen.
+    `key` names it in the saved configuration."""
 
-    def __init__(self, key, label, help=''):
+    def __init__(self, key, options, index=0, fmt=None):
         self.key = key
-        self.label = label
-        self.help = help
-
-    def detail(self, menu):
-        return ''
-
-
-class Pick(Field):
-    """Cycles through a list of (value, detail) pairs."""
-
-    def __init__(self, key, label, options, index=0, help='', fmt=None):
-        super().__init__(key, label, help)
         self.options = list(options)
         self.index = min(index, max(0, len(self.options) - 1))
         self.fmt = fmt
@@ -398,25 +220,6 @@ class Pick(Field):
     @property
     def value(self):
         return self.options[self.index][0] if self.options else None
-
-    def show(self):
-        if not self.options:
-            return '(none found)'
-        v = self.value
-        if self.fmt:
-            return self.fmt(v)
-        if isinstance(v, tuple):            # (path, kind) for a root filesystem
-            v = v[0]
-        if v is None:
-            return '(none)'
-        return os.path.basename(v) if isinstance(v, str) and os.sep in v else str(v)
-
-    def detail(self, menu):
-        return self.options[self.index][1] if self.options else ''
-
-    def step(self, delta):
-        if self.options:
-            self.index = (self.index + delta) % len(self.options)
 
     def load(self, saved):
         for i, (v, _) in enumerate(self.options):
@@ -428,80 +231,51 @@ class Pick(Field):
         return self.value
 
 
-class Flag(Field):
-    def __init__(self, key, label, value=False, help=''):
-        super().__init__(key, label, help)
-        self.value = bool(value)
+def root_rank(description, kind):
+    """How good a default a root filesystem is; lower wins.
 
-    def show(self):
-        return 'on' if self.value else 'off'
-
-    def step(self, delta):
-        self.value = not self.value
-
-    def load(self, saved):
-        self.value = bool(saved)
-
-    def dump(self):
-        return self.value
-
-
-class Line(Field):
-    """Free text, edited in place."""
-
-    def __init__(self, key, label, value='', hint='', help=''):
-        super().__init__(key, label, help)
-        self.value = value
-        self.hint = hint
-
-    def show(self):
-        return self.value or ('(%s)' % self.hint if self.hint else '(empty)')
-
-    def step(self, delta):
-        return 'edit'
-
-    def load(self, saved):
-        self.value = str(saved or '')
-
-    def dump(self):
-        return self.value
-
-
-# ---------------------------------------------------------------- the menu
-KEYS = (' ↑↓ move  ←→ change  enter boot  e edit  g kernel  w save-vm  x del-vm'
-        '  s default  q quit ')
+    Two things make the difference between a VM you can use and one you only
+    look at: it has to keep what you did, and it has to be able to install
+    things.  So a disk image beats an initramfs (which is RAM and is gone at
+    poweroff), and a disk with a distribution on it beats a bare busybox one
+    (no package manager).  `description` is what Probe.describe() returned,
+    e.g. 'Alpine 3.20.10, ext4 disk, 512M' or 'busybox, ext4 disk, 64M'.
+    """
+    if kind != 'disk':
+        return 2
+    return 1 if 'busybox' in description.lower() else 0
 
 
 class Menu:
+    """The current choice, and the saved ones."""
+
     def __init__(self, root='.', probe=None):
         self.root = root
         self.probe = probe or Probe(root)
         kernels, roots = discover(root)
         kopts = self.kernel_options(kernels)
         ropts = [(None, 'no root filesystem (the kernel will panic)')]
+        ranks = []
         for path, kind in roots:
             tag = 'initramfs, in RAM: changes are lost' if kind == 'initrd' \
                 else 'disk: changes are saved'
-            ropts.append(((path, kind), '%s  --  %s' % (self.probe.describe(path), tag)))
+            desc = self.probe.describe(path)
+            ropts.append(((path, kind), '%s  --  %s' % (desc, tag)))
+            ranks.append((root_rank(desc, kind), len(ropts) - 1))
+        # start on the most useful root found rather than the first one: one
+        # that keeps the guest's files, and that has a package manager
+        default_root = min(ranks)[1] if ranks else 0
+        # An initramfs root is RAM: nothing written to it outlasts the poweroff,
+        # and apk refuses to install into it.  So disk.img, when there is one,
+        # goes along and the guest mounts it at /persist.
+        self.persist = next((p for p, kind in roots if kind == 'disk'
+                             and os.path.basename(p) == 'disk.img'), None)
         self.fields = [
-            Pick('kernel', 'Kernel', kopts,
-                 help='which kernel image to boot -- g fetches another version'),
-            Pick('root', 'Root filesystem', ropts, index=1 if len(ropts) > 1 else 0,
-                 help='initramfs lives in RAM; a disk image keeps your changes'),
-            Pick('mem', 'Memory', [(m, '%d MiB of guest RAM' % m) for m in MEM_CHOICES],
-                 index=MEM_CHOICES.index(256), help='RAM given to the guest',
+            Pick('kernel', kopts),
+            Pick('root', ropts, index=default_root),
+            Pick('mem', [(m, '') for m in MEM_CHOICES], index=MEM_CHOICES.index(256),
                  fmt=lambda m: '%d MiB' % m),
-            Pick('net', 'Network', NET_CHOICES, help='see README: Networking'),
-            Flag('disk_ro', 'Disk read-only', False, help='attach the disk image read-only'),
-            Flag('realtime', 'Real time', True,
-                 help='off = skip idle periods, so the guest clock is deterministic'),
-            Flag('stats', 'Print stats', False, help='instruction count and MIPS at exit'),
-            Line('append', 'Kernel cmdline', '', 'default',
-                 help='replaces the default console=/root= arguments'),
-            Line('dump', 'Capture to pcap', '', 'off',
-                 help='write every frame the NIC sees to this file'),
-            Line('limit', 'Stop after N insns', '', 'no limit',
-                 help='for benchmarking; empty means run until the guest exits'),
+            Pick('net', NET_CHOICES),
         ]
         self.by_key = {f.key: f for f in self.fields}
         # Named VMs: a saved configuration you can give a name and reopen later.
@@ -509,11 +283,7 @@ class Menu:
         # deliberately kept out of `self.fields` so it never joins a snapshot.
         self.vms = self.probe.vms()
         self.current_vm = None
-        self.vm_field = Pick(VM_KEY, 'Saved VM', self._vm_options(),
-                             help='←→ open a saved VM   w save this one   x delete it')
-        self.rows = [self.vm_field] + self.fields
-        self.cursor = 0
-        self.message = ''
+        self.vm_field = Pick(VM_KEY, self._vm_options())
         self.restore(self.probe.last())
 
     # ------------------------------------------------------------ images
@@ -521,14 +291,6 @@ class Menu:
         if kernels is None:
             kernels = discover(self.root)[0]
         return [(k, self.probe.describe(k, kernel=True)) for k in kernels]
-
-    def rescan(self, select=None):
-        """Pick up images that appeared since the menu opened."""
-        f = self.by_key['kernel']
-        f.options = self.kernel_options()
-        f.index = 0
-        if select:
-            f.load(select)
 
     # ------------------------------------------------------------ persistence
     def restore(self, saved):
@@ -568,7 +330,7 @@ class Menu:
             self.vm_field.load(select)
 
     def load_vm(self, name):
-        """Load a saved VM's settings into the menu.  -> a message."""
+        """Load a saved VM's settings.  -> a message."""
         if name not in self.vms:
             return ''
         self.restore(self.vms[name])
@@ -609,297 +371,22 @@ class Menu:
         root = g('root').value
         if root:
             path, kind = root
-            out += (['-i', path] if kind == 'initrd' else ['-d', path])
-            if kind == 'disk' and g('disk_ro').value:
-                out.append('--disk-ro')
+            if kind == 'initrd':
+                out += ['-i', path]
+                if self.persist:
+                    out += ['-d', self.persist]
+            else:
+                out += ['-d', path]
         out += ['-m', str(g('mem').value)]
         out += ['--net', g('net').value]
-        if g('append').value.strip():
-            out += ['-a', g('append').value.strip()]
-        if g('dump').value.strip():
-            out += ['--net-dump', g('dump').value.strip()]
-        if g('limit').value.strip().isdigit():
-            out += ['--max-insns', g('limit').value.strip()]
-        if not g('realtime').value:
-            out.append('--no-realtime')
-        if g('stats').value:
-            out.append('--stats')
         return out
 
     def problems(self):
         """Anything that would stop this configuration from booting."""
         bad = []
         if not self.by_key['kernel'].value:
-            bad.append('no kernel found -- press g to fetch one from kernel.org')
+            bad.append('no kernel found -- ./run.sh builds one, or: make get-kernel VER=6.6.162')
         if not self.by_key['root'].value:
             bad.append('no root filesystem chosen: the kernel will panic')
-        limit = self.by_key['limit'].value.strip()
-        if limit and not limit.isdigit():
-            bad.append('instruction limit %r is not a number' % limit)
         return bad
 
-
-# ---------------------------------------------------------------- curses front end
-TITLE = 'pyvm  --  RISC-V RV64GC virtual machine in Python'
-
-
-def _edit(win, y, x, width, value):
-    """Read a line in place.  Enter accepts, Esc cancels, returns None then."""
-    import curses
-    buf = list(value)
-    curses.curs_set(1)
-    try:
-        while True:
-            text = ''.join(buf)[-width:]
-            win.addstr(y, x, text.ljust(width)[:width], curses.A_REVERSE)
-            win.move(y, x + min(len(text), width - 1))
-            win.refresh()
-            c = win.getch()
-            if c in (10, 13, curses.KEY_ENTER):
-                return ''.join(buf)
-            if c == 27:
-                return None
-            if c in (curses.KEY_BACKSPACE, 127, 8):
-                if buf:
-                    buf.pop()
-            elif c == curses.KEY_RESIZE:
-                return ''.join(buf)
-            elif 32 <= c < 127:
-                buf.append(chr(c))
-    finally:
-        curses.curs_set(0)
-
-
-def _vm_stepped(menu, field):
-    """React when the arrows move across the Saved VM selector.  -> a message."""
-    if field is not menu.vm_field:
-        return ''
-    name = field.value
-    if name is None:
-        menu.current_vm = None
-        return ''
-    return menu.load_vm(name)
-
-
-def _prompt_name(win, menu):
-    """Ask for a VM name on the bottom line.  -> the text, or None if cancelled."""
-    h, w = win.getmaxyx()
-    label = '  save VM as: '
-    try:
-        win.addnstr(h - 3, 1, label.ljust(w - 2), w - 2, _pair(2))
-    except Exception:
-        pass
-    got = _edit(win, h - 3, 1 + len(label), min(30, max(4, w - len(label) - 3)),
-                menu.current_vm or '')
-    return None if got is None else got.strip()
-
-
-def _shell_out(win, fn):
-    """Hand the terminal back, run fn on it, then restore the menu."""
-    import curses
-    try:
-        curses.def_prog_mode()
-        curses.endwin()
-    except curses.error:
-        pass                          # not a real screen: nothing to hand back
-    try:
-        return fn()
-    finally:
-        try:
-            curses.reset_prog_mode()
-        except curses.error:
-            pass
-        win.clearok(True)
-        win.refresh()
-
-
-def _pair(n):
-    """A colour attribute, or plain text where colours are unavailable."""
-    import curses
-    try:
-        return curses.color_pair(n)
-    except (curses.error, ValueError):
-        return 0
-
-
-def _draw(win, menu):
-    import curses
-    win.erase()
-    h, w = win.getmaxyx()
-    bold = curses.A_BOLD
-    dim = curses.A_DIM
-    win.addnstr(0, 0, TITLE.ljust(w), w - 1, bold | _pair(1))
-    labelw = max(len(f.label) for f in menu.rows) + 2
-    valuew = 22
-    for i, f in enumerate(menu.rows):
-        y = 2 + i
-        if y >= h - 4:
-            break
-        here = i == menu.cursor
-        attr = curses.A_REVERSE if here else curses.A_NORMAL
-        win.addnstr(y, 1, f.label.ljust(labelw), labelw, dim if not here else attr)
-        win.addnstr(y, 1 + labelw, f.show().ljust(valuew), valuew,
-                    attr | (bold if here else 0))
-        room = w - (2 + labelw + valuew) - 1
-        if room > 4:
-            win.addnstr(y, 2 + labelw + valuew, f.detail(menu), room, dim)
-    # the command this menu stands for, so the flags stay discoverable
-    argv = menu.argv()
-    if argv is not None and h > 7:
-        line = 'python3 -m pyvm ' + ' '.join(argv)
-        win.addnstr(h - 4, 1, line[:w - 2], w - 2, dim)
-    if h > 6:
-        note = menu.message or menu.rows[menu.cursor].help
-        win.addnstr(h - 3, 1, note[:w - 2], w - 2,
-                    _pair(2) if menu.message else dim)
-    if h > 5:
-        win.addnstr(h - 2, 0, KEYS.ljust(w), w - 1, _pair(1))
-    win.refresh()
-
-
-def _loop(win, menu):
-    """-> argv to boot with, or None if the user quit."""
-    import curses
-    try:
-        curses.curs_set(0)
-        curses.use_default_colors()
-        curses.init_pair(1, curses.COLOR_BLACK, curses.COLOR_CYAN)
-        curses.init_pair(2, curses.COLOR_YELLOW, -1)
-    except curses.error:
-        pass
-    while True:
-        _draw(win, menu)
-        try:
-            c = win.getch()
-        except KeyboardInterrupt:
-            return None
-        menu.message = ''
-        f = menu.rows[menu.cursor]
-        if c in (curses.KEY_UP, ord('k')):
-            menu.cursor = (menu.cursor - 1) % len(menu.rows)
-        elif c in (curses.KEY_DOWN, ord('j'), 9):
-            menu.cursor = (menu.cursor + 1) % len(menu.rows)
-        elif c in (curses.KEY_LEFT, ord('h')):
-            f.step(-1)
-            menu.message = _vm_stepped(menu, f)
-        elif c in (curses.KEY_RIGHT, ord('l'), ord(' ')):
-            stepped = f.step(1)
-            menu.message = _vm_stepped(menu, f)
-            if stepped == 'edit':
-                c = ord('e')
-        elif c in (ord('q'), 27):
-            return None
-        elif c in (10, 13, curses.KEY_ENTER):
-            bad = menu.problems()
-            if bad:
-                menu.message = bad[0]
-                continue
-            menu.probe.save(menu.snapshot(), menu.vms)
-            return menu.argv()
-        elif c in (ord('g'), ord('G')):
-            image, note = _shell_out(win, lambda: get_kernel(menu.root))
-            if image:
-                menu.rescan(select=image)
-            menu.message = note
-        elif c in (ord('w'), ord('W')):
-            name = _prompt_name(win, menu)
-            if name is not None:
-                menu.message = menu.save_vm(name)
-        elif c in (ord('x'), ord('X')):
-            menu.message = menu.delete_vm(menu.vm_field.value)
-        elif c == ord('s'):
-            menu.probe.save(menu.snapshot(), menu.vms)
-            menu.message = 'saved as the default for next time'
-        if c == ord('e') and isinstance(f, Line):
-            h, w = win.getmaxyx()
-            labelw = max(len(x.label) for x in menu.rows) + 2
-            got = _edit(win, 2 + menu.cursor, 1 + labelw, 22, f.value)
-            if got is not None:
-                f.value = got
-
-
-def curses_menu(root='.'):
-    import curses
-    menu = Menu(root)
-    return curses.wrapper(_loop, menu)
-
-
-# ---------------------------------------------------------------- plain fallback
-def text_menu(root='.'):
-    """Used when curses will not start (a dumb terminal, say)."""
-    menu = Menu(root)
-    while True:
-        print('\n%s\n' % TITLE)
-        for i, f in enumerate(menu.rows, 1):
-            print('  %2d) %-20s %-24s %s' % (i, f.label, f.show(), f.detail(menu)[:40]))
-        argv = menu.argv()
-        print('\n  python3 -m pyvm %s' % (' '.join(argv) if argv else '(incomplete)'))
-        for bad in menu.problems():
-            print('  ! %s' % bad)
-        try:
-            answer = input('\n  number to change, g for another kernel, w to save a '
-                           'VM, x to delete one, Enter to boot, q to quit: ').strip()
-        except (EOFError, KeyboardInterrupt):
-            return None
-        if answer.lower() in ('q', 'quit'):
-            return None
-        if answer.lower() == 'g':
-            image, note = get_kernel(menu.root)
-            if image:
-                menu.rescan(select=image)
-            if note:
-                print('  %s' % note)
-            continue
-        if answer.lower() == 'w':
-            try:
-                name = input('  save VM as (now %r): ' % (menu.current_vm or '')).strip()
-            except (EOFError, KeyboardInterrupt):
-                return None
-            print('  %s' % menu.save_vm(name or menu.current_vm or ''))
-            continue
-        if answer.lower() == 'x':
-            print('  %s' % menu.delete_vm(menu.vm_field.value))
-            continue
-        if not answer:
-            if menu.problems():
-                continue
-            menu.probe.save(menu.snapshot(), menu.vms)
-            return menu.argv()
-        if not answer.isdigit() or not 1 <= int(answer) <= len(menu.rows):
-            continue
-        f = menu.rows[int(answer) - 1]
-        if isinstance(f, Line):
-            try:
-                f.value = input('  %s (now %r): ' % (f.label, f.value)).strip()
-            except (EOFError, KeyboardInterrupt):
-                return None
-        elif isinstance(f, Pick):
-            for i, (_, detail) in enumerate(f.options, 1):
-                mark = '*' if i - 1 == f.index else ' '
-                print('      %s %d) %s' % (mark, i, detail))
-            try:
-                pick = input('      choose: ').strip()
-            except (EOFError, KeyboardInterrupt):
-                return None
-            if pick.isdigit() and 1 <= int(pick) <= len(f.options):
-                f.index = int(pick) - 1
-                note = _vm_stepped(menu, f)
-                if note:
-                    print('  %s' % note)
-        else:
-            f.step(1)
-
-
-def choose(root='.'):
-    """Show the boot menu; return the argv to run, or None if cancelled."""
-    try:
-        import curses                                          # noqa: F401
-    except ImportError:
-        return text_menu(root)
-    if os.environ.get('TERM', 'dumb') in ('', 'dumb', 'unknown'):
-        return text_menu(root)
-    try:
-        return curses_menu(root)
-    except Exception:
-        # a terminal curses cannot drive should not stop the VM from starting
-        return text_menu(root)

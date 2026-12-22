@@ -142,9 +142,9 @@ class VirtioMMIO:
         elif q is None and 0x38 <= off <= 0xA4:
             pass                                  # queue the driver must not be using
         elif off == 0x38:
-            q.num = min(v, q.qmax) or q.qmax
+            q.num = v if 0 < v <= q.qmax and not v & (v - 1) else 0     # a power of two
         elif off == 0x44:
-            q.ready = v & 1
+            q.ready = (v & 1) if q.num else 0
         elif off == 0x50:
             if v < self.num_queues and self.queues[v].ready:
                 self.guarded(self.kick, v)

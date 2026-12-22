@@ -1,24 +1,19 @@
-"""A small desktop launcher for pyvm, styled after Claude.
+"""The pyvm window, styled after Claude: `python3 -m pyvm` opens it.
 
-`python3 -m pyvm --gui` opens this window instead of the text menu.  It does the
-same job the boot menu does -- choose a kernel, a root filesystem and some
-options, or reopen a saved VM -- and it also lists the machines you have *frozen*
-(pyvm/snapshot.py) so you can thaw one with a click.  Picking something closes
-the window and hands an ordinary argument list back to the command line, so the
-Linux console then runs in the terminal you launched from, exactly as always.
+Choose a kernel, a root filesystem and some options, reopen a saved VM, or thaw
+one of the machines you have *frozen* (snapshot.py).  Picking something closes
+the window and hands an argument list back to the command line, so the Linux
+console then runs in the terminal you launched from.
 
-The heavy lifting is shared with the text launcher: a hidden `launcher.Menu`
-holds the real settings and turns them into the command line, so the two front
-ends can never drift apart.  This file is only the window.
-
-It needs Tk (python3-tk) and a display; `available()` says whether both are
-there, and `choose()` falls back to the text menu when they are not.
+The settings themselves live in launcher.Menu; this file is only the window.  It
+needs Tk (python3-tk) and a display.
 """
 
 import os
 
 from . import launcher
 from . import snapshot
+from .errors import VMError
 
 # ------------------------------------------------------------------ the look
 # A warm, paper-like palette in the spirit of Claude: cream ground, clay accent.
@@ -325,15 +320,15 @@ class App:
 
 
 def choose(root='.'):
-    """Show the window and return an argv list to boot with, or None.
-
-    Falls back to the text menu when Tk or a display is unavailable."""
+    """Show the window and return an argv list to boot with, or None if it was
+    closed.  Raises VMError when a window cannot be opened here."""
     try:
-        import tkinter                                          # noqa: F401
-    except Exception:
-        return launcher.text_menu(root)
+        import tkinter as tk
+    except ImportError:
+        raise VMError('the pyvm window needs Tk (on Debian or Ubuntu: '
+                      'sudo apt install python3-tk)')
     try:
-        return App(root).run()
-    except Exception:
-        # A broken display should never stop the VM from starting.
-        return launcher.choose(root)
+        app = App(root)
+    except tk.TclError as e:
+        raise VMError('cannot open the pyvm window: %s' % e)
+    return app.run()
