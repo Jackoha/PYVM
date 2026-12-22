@@ -69,6 +69,9 @@ class Machine:
         self.htif = None            # (tohost, fromhost) physical addresses for test programs
         self.bootargs = ''
         self.stats_insns = 0
+        # Filled in by the launcher so the freeze hotkey can label a snapshot.
+        self.snap_meta = {'root': '.', 'net': '', 'kernel': ''}
+        self.last_snapshot = None
 
     def close(self):
         """Release the devices' host resources (disk file, network sockets)."""
@@ -76,6 +79,37 @@ class Machine:
             close = getattr(dev, 'close', None)
             if close is not None:
                 close()
+
+    # ------------------------------------------------------------------ snapshot
+    # The named devices whose registers belong in a snapshot (TestDevice is
+    # stateless; the disk's contents and RAM are captured separately as bytes).
+    _SNAP_DEVICES = ('clint', 'plic', 'uart', 'rtc', 'disk', 'net')
+
+    def capture_state(self):
+        """All architectural state except RAM and the disk image (bytes, saved
+        on their own).  Pairs with `apply_state` on a freshly built Machine."""
+        st = {'cpu': self.cpu.state(),
+              'bootargs': self.bootargs,
+              'stats_insns': self.stats_insns,
+              'htif': list(self.htif) if self.htif else None,
+              'devices': {}}
+        for name in self._SNAP_DEVICES:
+            dev = getattr(self, name, None)
+            if dev is not None and hasattr(dev, 'state'):
+                st['devices'][name] = dev.state()
+        return st
+
+    def apply_state(self, st):
+        """Restore state from `capture_state` into this (un-run) Machine."""
+        for name, ds in st.get('devices', {}).items():
+            dev = getattr(self, name, None)
+            if dev is not None and hasattr(dev, 'load_state'):
+                dev.load_state(ds)
+        self.bootargs = st.get('bootargs', '')
+        self.stats_insns = st.get('stats_insns', 0)
+        h = st.get('htif')
+        self.htif = tuple(h) if h else None
+        self.cpu.load_state(st['cpu'])      # last: rebuilds the TLBs from mstatus/satp
 
     # ------------------------------------------------------------------ bus
     def mmio_read(self, pa, size):
@@ -373,6 +407,9 @@ class Machine:
                     cpu.check_irq()
                 if self.htif is not None:
                     self.poll_htif()
+                if con.snapshot_requested:
+                    con.snapshot_requested = False
+                    self.freeze()
                 if con.quit_requested:
                     raise Halt(0, 'quit (Ctrl-A X)')
         except Halt as h:
@@ -381,6 +418,24 @@ class Machine:
         finally:
             self.stats_insns += executed
             con.flush()
+
+    def freeze(self, name=None):
+        """Write a snapshot of the running machine and keep going.  Triggered by
+        Ctrl-A S; returns the snapshot's name, or None if it could not be saved."""
+        from . import snapshot
+        info = self.snap_meta
+        root = info.get('root', '.')
+        try:
+            name = name or snapshot.auto_name(root)
+            snapshot.save(self, name, root=root,
+                          net_spec=info.get('net', ''), kernel=info.get('kernel', ''))
+        except Exception as e:                       # a bad disk, a full filesystem...
+            self.console.write(('\r\n[pyvm] snapshot failed: %s\r\n' % e).encode())
+            return None
+        self.last_snapshot = name
+        self.console.write(('\r\n[pyvm] frozen as "%s" -- resume it from the menu\r\n'
+                            % name).encode())
+        return name
 
     def idle(self):
         """The hart executed WFI: wait for the next timer event or console input."""
@@ -422,6 +477,8 @@ class Machine:
                 got = False
             if got:
                 self.uart.poll(con)
+            if con.snapshot_requested:
+                return                      # let the main loop freeze, then idle again
             if con.quit_requested:
                 raise Halt(0, 'quit (Ctrl-A X)')
 

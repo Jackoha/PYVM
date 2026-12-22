@@ -64,6 +64,31 @@ class VirtioMMIO:
     def close(self):
         pass
 
+    # ------------------------------------------------------------------ snapshot
+    def state(self):
+        """The transport registers and virtqueue pointers (not the rings, which
+        live in guest RAM and are restored with it)."""
+        return {
+            'status': self.status, 'dev_feat_sel': self.dev_feat_sel,
+            'drv_feat_sel': self.drv_feat_sel, 'drv_features': self.drv_features,
+            'queue_sel': self.queue_sel, 'int_status': self.int_status,
+            'config_gen': self.config_gen,
+            'queues': [{'num': q.num, 'ready': q.ready, 'desc': q.desc,
+                        'avail': q.avail, 'used': q.used, 'last_avail': q.last_avail}
+                       for q in self.queues],
+        }
+
+    def load_state(self, s):
+        self.status = s['status']
+        self.dev_feat_sel, self.drv_feat_sel = s['dev_feat_sel'], s['drv_feat_sel']
+        self.drv_features = s['drv_features']
+        self.queue_sel, self.int_status = s['queue_sel'], s['int_status']
+        self.config_gen = s['config_gen']
+        for q, qs in zip(self.queues, s['queues']):
+            q.num, q.ready = qs['num'], qs['ready']
+            q.desc, q.avail, q.used = qs['desc'], qs['avail'], qs['used']
+            q.last_avail = qs['last_avail']
+
     # ------------------------------------------------------------------ registers
     def read(self, off, size):
         if off >= 0x100:

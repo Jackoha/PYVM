@@ -19,6 +19,7 @@ class VirtioBlock(VirtioMMIO):
     def __init__(self, machine, irq, path, readonly=False):
         super().__init__(machine, irq)
         self.readonly = readonly
+        self.path = path
         self.fd = os.open(path, os.O_RDONLY if readonly else os.O_RDWR)
         self.capacity = os.fstat(self.fd).st_size // 512
         self.features = VIRTIO_F_VERSION_1 | VIRTIO_BLK_F_FLUSH

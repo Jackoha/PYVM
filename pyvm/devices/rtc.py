@@ -12,6 +12,12 @@ class GoldfishRTC:
         self.alarm = 0
         self.irq_enabled = 0
 
+    def state(self):
+        return {'alarm': self.alarm, 'irq_enabled': self.irq_enabled}
+
+    def load_state(self, s):
+        self.alarm, self.irq_enabled = s['alarm'], s['irq_enabled']
+
     def read(self, off, size):
         if off == 0x00:                       # TIME_LOW (latches TIME_HIGH)
             t = time.time_ns()

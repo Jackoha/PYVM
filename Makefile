@@ -17,6 +17,8 @@
 #   make test-net                     the same, plus the network checks
 #   make test-slirp                   test the network stack alone (no kernel needed)
 #   make test-persist                 check the disk keeps files across a reboot
+#   make test-snapshot                check freeze/thaw of RAM, registers, devices
+#   make test-snapshot-boot           boot, freeze a RAM-only file, resume, find it
 #   make test-applets                 check busybox's applet table can be read
 #   make boot-phases                  where a boot spends its instructions
 
@@ -29,7 +31,8 @@ NET     ?= user
 
 .PHONY: busybox rootfs kernel kernels get-kernel alpine apk \
 	run run-disk run-alpine \
-	test test-net test-slirp test-persist test-launcher test-applets boot-phases
+	test test-net test-slirp test-persist test-launcher test-gui test-snapshot \
+	test-snapshot-boot test-applets boot-phases
 
 busybox: busybox.static
 busybox.static:
@@ -89,6 +92,15 @@ test-persist: $(IMAGE) disk.img
 
 test-launcher:
 	$(PYTHON) tests/test_launcher.py
+
+test-gui:
+	$(PYTHON) tests/test_gui.py
+
+test-snapshot:
+	$(PYTHON) tests/test_snapshot.py
+
+test-snapshot-boot: $(IMAGE) rootfs.cpio
+	$(PYTHON) tests/snapshot_boot.py --kernel $(IMAGE) --initrd rootfs.cpio --mem $(MEM)
 
 test-applets:
 	$(PYTHON) tests/test_applets.py

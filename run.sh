@@ -4,6 +4,7 @@
 #   ./run.sh                  build what is missing, boot with the initramfs
 #   ./run.sh --disk           boot with disk.img (ext4) as the root filesystem
 #   ./run.sh --alpine         boot Alpine Linux (alpine.img) -- has curl and apk
+#   ./run.sh --gui            open the desktop window (pick a machine, or thaw one)
 #   ./run.sh --defconfig      use a stock-defconfig kernel (Image-defconfig) instead
 #   ./run.sh --rebuild        rebuild the kernel even if an Image already exists
 #   ./run.sh --build-only     build everything, do not boot
@@ -36,6 +37,7 @@ CONFIG=tiny
 BOOT=initrd
 REBUILD=0
 RUN=1
+GUI=0
 MEM=128
 NET=user
 FWD=
@@ -47,6 +49,7 @@ while [ $# -gt 0 ]; do
     case "$1" in
         --disk)       BOOT=disk ;;
         --alpine)     BOOT=alpine ;;
+        --gui)        GUI=1 ;;
         --defconfig)  CONFIG=defconfig ;;
         --rebuild)    REBUILD=1 ;;
         --build-only) RUN=0 ;;
@@ -191,6 +194,10 @@ if [ -n "$FWD" ]; then
     esac
 fi
 ARGS+=(--net "$NET")
+if [ "$GUI" = 1 ]; then
+    step "Opening the pyvm window (choose a machine or thaw a frozen one)"
+    exec "$PYTHON" -m pyvm --gui "${EXTRA[@]}"
+fi
 step "Booting: $PYTHON -m pyvm ${ARGS[*]} -m $MEM ${EXTRA[*]:-}"
 echo "    (shell prompt after ~15 s; 'poweroff -f' or Ctrl-A X to exit)"
 exec "$PYTHON" -m pyvm "${ARGS[@]}" -m "$MEM" "${EXTRA[@]}"

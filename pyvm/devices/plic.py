@@ -17,6 +17,17 @@ class PLIC:
         self.enable = [0, 0]
         self.threshold = [0, 0]
 
+    def state(self):
+        return {'priority': list(self.priority), 'lines': self.lines,
+                'pending': self.pending, 'claimed': self.claimed,
+                'enable': list(self.enable), 'threshold': list(self.threshold)}
+
+    def load_state(self, s):
+        self.priority = list(s['priority'])
+        self.lines, self.pending, self.claimed = s['lines'], s['pending'], s['claimed']
+        self.enable = list(s['enable'])
+        self.threshold = list(s['threshold'])
+
     def set_irq(self, n, level):
         bit = 1 << n
         if level:

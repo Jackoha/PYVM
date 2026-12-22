@@ -11,6 +11,12 @@ class CLINT:
         self.m = machine
         self.mtimecmp = M64
 
+    def state(self):
+        return {'mtimecmp': self.mtimecmp}
+
+    def load_state(self, s):
+        self.mtimecmp = s['mtimecmp']
+
     @staticmethod
     def _get(value, off, size):
         return (value >> (8 * (off & 7))) & ((1 << (8 * size)) - 1)

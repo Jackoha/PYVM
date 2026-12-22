@@ -21,6 +21,18 @@ class UART16550:
         self.dlm = 0
         self.thr_pending = False    # "THR empty" interrupt condition
 
+    def state(self):
+        return {'rx': list(self.rx), 'ier': self.ier, 'lcr': self.lcr, 'mcr': self.mcr,
+                'scr': self.scr, 'fcr': self.fcr, 'dll': self.dll, 'dlm': self.dlm,
+                'thr_pending': self.thr_pending}
+
+    def load_state(self, s):
+        self.rx = deque(s['rx'])
+        self.ier, self.lcr, self.mcr = s['ier'], s['lcr'], s['mcr']
+        self.scr, self.fcr = s['scr'], s['fcr']
+        self.dll, self.dlm = s['dll'], s['dlm']
+        self.thr_pending = s['thr_pending']
+
     # ------------------------------------------------------------------ guest side
     def read(self, off, size):
         dlab = self.lcr & 0x80
