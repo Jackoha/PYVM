@@ -162,8 +162,9 @@ def parse_udp(seg):
     if len(seg) < 8:
         return None
     sport, dport, ln, _ = struct.unpack_from('!HHHH', seg, 0)
-    end = len(seg) if ln < 8 else min(ln, len(seg))
-    return sport, dport, seg[8:end]
+    if ln < 8 or ln > len(seg):
+        return None
+    return sport, dport, seg[8:ln]
 
 
 # ---------------------------------------------------------------- TCP

@@ -64,7 +64,7 @@ def _convert(kind, opts, allowed):
     return out
 
 
-def create(spec='user', dump=None):
+def create(spec='user'):
     """Build a backend from a spec string.  Returns None for 'none'."""
     kind, opts, fwd = _parse(spec)
     if kind in ('none', 'off'):
@@ -76,12 +76,18 @@ def create(spec='user', dump=None):
         kw = _convert(kind, opts, USER_OPTS)
         if 'net' in kw:
             kw['network'] = kw.pop('net')
-        return Slirp(hostfwd=fwd, **kw)
+        try:
+            return Slirp(hostfwd=fwd, **kw)
+        except (TypeError, ValueError, OverflowError) as e:
+            raise NetError('--net user: %s' % e)
     if kind == 'tap':
         from .tap import Tap
         if fwd:
             raise NetError('--net tap: hostfwd= only applies to user networking')
-        return Tap(**_convert(kind, opts, TAP_OPTS))
+        try:
+            return Tap(**_convert(kind, opts, TAP_OPTS))
+        except (TypeError, ValueError, OverflowError) as e:
+            raise NetError('--net tap: %s' % e)
     raise NetError('--net: unknown backend %r (want user, tap or none)' % kind)
 
 

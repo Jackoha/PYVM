@@ -1,21 +1,26 @@
 """RV64GC hart: architectural state, CSRs, traps, Sv39 MMU and the run loop.
 
-Performance notes (this is the hot part of the VM):
+Instructions run in the C engine (native/core.c).  It stops before anything it
+leaves to this side -- M-mode traps and the SBI, MMIO, wfi, sfence.vma, rarely
+used CSRs, accesses that cross a page -- and CPU._step runs that one instruction
+through the decoder in decode.py, then the engine carries on.
 
-* Guest RAM is an anonymous mmap viewed through typed memoryviews, so an
-  aligned load/store is a single index operation.
-* Data TLBs are plain dicts ``vpn -> (ram_offset - vaddr)``, one dict per
-  (effective privilege, SUM, MXR) combination, so switching U<->S or toggling
-  SUM never needs a flush.  Only RAM pages are cached; MMIO always takes the
-  slow path.
-* Instruction fetch goes through per-physical-page lists of decoded handlers.
-  Pages that hold decoded code are kept out of the write TLB, so any store to
-  them takes the slow path, which throws the decoded page away (self-modifying
-  code, page reuse, DMA ...).
+* Both sides work on the same guest RAM (an anonymous mmap) and the same
+  register arrays, so nothing is copied between them.
+* Each side has its own TLB.  Here they are dicts ``vpn -> (ram_offset - vaddr)``,
+  one per (effective privilege, SUM, MXR) combination; only RAM pages are
+  cached.  flush_tlb() empties both sides.
+* decode.py implements every instruction, not only the ones the engine hands
+  back, so setting CPU.reference runs a program entirely on this side.  That is
+  several hundred times slower and exists to check the engine against
+  (tests/test_core.py).
 """
 
-from .errors import Trap, Break, Refetch, VMError
+import ctypes
+
+from .errors import Trap, Break, VMError
 from . import decode as _decode
+from . import native as _native
 
 M64 = (1 << 64) - 1
 RAM_BASE = 0x80000000
@@ -37,11 +42,9 @@ S_INTS = SSIP | STIP | SEIP
 IRQ_ORDER = (11, 3, 7, 9, 1, 5)          # MEI, MSI, MTI, SEI, SSI, STI
 
 PPN_MASK = (1 << 44) - 1
-CODE_STORE_LIMIT = 256          # slow-path stores before a code page is demoted to data
 
-# Host-side caches the guest can fill at will, so each has a ceiling.
+# Host-side caches the guest can fill at will, so they have a ceiling.
 TLB_MAX = 1 << 16               # translations per TLB
-CODE_PAGES_MAX = 1 << 14        # decoded pages (~33 KiB of host memory each)
 
 # Physical memory protection.  Regions are multiples of a page, which the spec
 # allows and software detects by reading pmpaddr back; it means one TLB entry
@@ -67,8 +70,18 @@ ABI = ['zero', 'ra', 'sp', 'gp', 'tp', 't0', 't1', 't2', 's0', 's1', 'a0', 'a1',
 class CPU:
     def __init__(self, machine):
         self.m = machine
-        self.x = [0] * 33          # x[32] is the junk sink for writes to x0
-        self.f = [0] * 32
+        self.native = _native.load()
+        self.reference = False      # run on the Python side only (tests)
+        # the C engine and this side share the register files
+        self.x = (ctypes.c_uint64 * 33)()   # x[32] is the junk sink for writes to x0
+        self.f = (ctypes.c_uint64 * 32)()
+        h = self._hart = _native.Hart()
+        self._ram_ref = ctypes.c_char.from_buffer(machine.ram)
+        h.ram = ctypes.addressof(self._ram_ref)
+        h.ram_size = machine.ram_size
+        h.x = ctypes.addressof(self.x)
+        h.f = ctypes.addressof(self.f)
+        self._hp = ctypes.byref(h)
         self.pc = 0
         self.priv = 3
         self.fflags = 0
@@ -102,22 +115,13 @@ class CPU:
         self.mi = mv.cast('i')
         self.mQ = mv.cast('Q')
 
-        # TLBs / decoded code
+        # TLBs
         self.tlb_sets = {}
-        self.itlbs, self.rtlbs, self.wtlbs = [], [], []
         self.super_regions = {}
         self.super_count = 0
-        self.code_pages = {}
-        self.itlb = self.rtlb = self.wtlb = None
+        self.rtlb = self.wtlb = None
         self.set_tlb_cells = None       # installed by the decoder
         self.update_tlbs()
-
-        cpu = self
-
-        def refetch(pc):
-            cpu.pc = pc
-            raise Refetch()
-        self.refetch_list = [refetch] * 4096
 
         self.csrs = self._build_csrs()
         self.decode = _decode.build(self)
@@ -126,93 +130,107 @@ class CPU:
     # ------------------------------------------------------------------ run loop
     def run_batch(self, n):
         """Execute up to n instructions.  Returns the number executed."""
+        if self.reference:
+            return self._run_reference(n)
+        h = self._hart
+        hp = self._hp
+        run = self.native.run
+        done = 0
+        h.mtime = self.mtime & M64
+        h.instret = self.instret & M64
+        h.mcounteren = self.mcounteren
+        h.scounteren = self.scounteren
+        while done < n:
+            priv = self.priv
+            st = self.mstatus
+            h.pc = self.pc
+            h.priv = priv
+            h.mstatus = st
+            h.satp = self.satp
+            h.mip = self.mip
+            h.mie = self.mie
+            h.mideleg = self.mideleg
+            h.medeleg = self.medeleg
+            h.stvec = self.stvec
+            h.sepc = self.sepc
+            h.scause = self.scause
+            h.stval = self.stval
+            h.sscratch = self.sscratch
+            h.fflags = self.fflags
+            h.frm = self.frm
+            run(hp, n - done)
+            done += h.count
+            # the engine takes S-mode traps, runs sret and some S-mode CSRs
+            self.pc = h.pc
+            self.mstatus = h.mstatus
+            self.stvec = h.stvec
+            self.sepc = h.sepc
+            self.scause = h.scause
+            self.stval = h.stval
+            self.sscratch = h.sscratch
+            self.fflags = h.fflags
+            self.frm = h.frm
+            self.priv = h.priv
+            if self.priv != priv or (st ^ self.mstatus) & (SUM | MXR | MPRV):
+                self.update_tlbs()
+            status = h.status
+            if status == _native.EXIT_TRAP:
+                self.trap(h.cause, h.tval, h.pc)
+                break
+            if status != _native.EXIT_PYTHON:   # budget spent, or an interrupt is ready
+                break
+            ran, more = self._step()
+            done += ran
+            if not more:
+                break
+        return done
+
+    def _step(self):
+        """Run the instruction at pc on this side.  Returns (instructions
+        executed, whether the batch may carry on)."""
         pc = self.pc
-        itlb = self.itlb
-        vpn = -1
-        page = None
-        i = 0
         try:
-            for i in range(n):
-                if pc >> 12 != vpn:
-                    page = itlb.get(pc >> 12)
-                    if page is None:
-                        pc &= M64           # falling off the top wraps to 0
-                        page = self.fetch_page(pc)
-                    vpn = pc >> 12
-                pc = page[pc & 4095](pc)
-        except Refetch:
-            return i
+            self.pc = self.decode(self.fetch(pc))(pc) & M64
+            return 1, True
         except Break:
-            return i + 1
+            return 1, False
         except Trap as t:
             self.trap(t.cause, t.tval, pc)
-            return i
-        self.pc = pc
-        return n
+            return 0, False
 
-    def fetch_page(self, pc):
-        pa, level = self.translate(pc, 0)
-        o = pa - RAM_BASE
+    def _run_reference(self, n):
+        done = 0
+        while done < n:
+            ran, more = self._step()
+            done += ran
+            if not more:
+                break
+        return done
+
+    def fetch(self, pc):
+        """The instruction word at virtual address pc (may raise Trap)."""
+        o = self.translate(pc, 0)[0] - RAM_BASE
         if o < 0 or o >= self.ram_size:
             raise Trap(1, pc)
-        rp = o >> 12
-        pg = self.code_pages.get(rp)
-        if pg is None:
-            if len(self.code_pages) >= CODE_PAGES_MAX:
-                self.drop_code()
-            pg = self.new_code_page(rp)
-            for d in self.wtlbs:        # stores to this page must now take the slow path
-                d.clear()
-        vpn = pc >> 12
-        self._tlb_add(self.itlb, vpn, pg)
-        if level:
-            self._note_super(vpn, level)
-        return pg
-
-    def new_code_page(self, rp):
-        """Decoded-handler list for RAM page rp: slot [pc & 4095] holds the
-        handler for the instruction at pc; slot 4096 holds the page's RAM offset.
-        Slots start out as a stub that decodes the instruction on first use."""
-        decode_fill = self.decode_fill
-
-        def stub(pc):
-            return decode_fill(pc, pg)(pc)
-        pg = [stub] * 4096
-        pg += [rp << 12, stub, 0]       # 4096: RAM offset, 4097: stub, 4098: store count
-        self.code_pages[rp] = pg
-        return pg
-
-    def decode_fill(self, pc, page):
-        off = pc & 4095
-        o = page[4096] + off
         lo = self.mH[o >> 1]
         if (lo & 3) != 3:
-            h = self.decode(lo)
-        elif off == 4094:
-            # 32-bit instruction straddling a page boundary: never cached
-            pa, _ = self.translate((pc + 2) & M64, 0)
-            o2 = pa - RAM_BASE
-            if o2 < 0 or o2 >= self.ram_size:
-                raise Trap(1, (pc + 2) & M64)
-            return self.decode(lo | (self.mH[o2 >> 1] << 16))
-        else:
-            h = self.decode(lo | (self.mH[(o >> 1) + 1] << 16))
-        page[off] = h
-        return h
+            return lo
+        if (pc & 4095) != 4094:
+            return lo | (self.mH[(o >> 1) + 1] << 16)
+        pc2 = (pc + 2) & M64                    # straddles a page boundary
+        o = self.translate(pc2, 0)[0] - RAM_BASE
+        if o < 0 or o >= self.ram_size:
+            raise Trap(1, pc2)
+        return lo | (self.mH[o >> 1] << 16)
 
-    def invalidate_code(self, rp):
-        pg = self.code_pages.pop(rp)
-        pg[:4096] = self.refetch_list
-        for d in self.itlbs:
-            d.clear()
+    @property
+    def reservation(self):
+        """Address reserved by LR (M64 = none); the engine's SC uses the same one."""
+        return self._hart.reservation
 
-    def drop_code(self):
-        """Forget every decoded page (they are re-decoded on demand)."""
-        for pg in self.code_pages.values():
-            pg[:4096] = self.refetch_list
-        self.code_pages.clear()
-        for d in self.itlbs:
-            d.clear()
+    @reservation.setter
+    def reservation(self, a):
+        self._hart.reservation = a & M64
 
     # ------------------------------------------------------------------ TLB management
     def _tlb_add(self, d, vpn, v):
@@ -225,11 +243,6 @@ class CPU:
         priv = self.priv
         st = self.mstatus
         ts = self.tlb_sets
-        d = ts.get(priv)
-        if d is None:
-            d = ts[priv] = {}
-            self.itlbs.append(d)
-        self.itlb = d
         dp = ((st >> 11) & 3) if (priv == 3 and st & MPRV) else priv
         su = 1 if (dp == 1 and st & SUM) else 0
         mxr = 1 if st & MXR else 0
@@ -237,18 +250,17 @@ class CPU:
         d = ts.get(k)
         if d is None:
             d = ts[k] = {}
-            self.rtlbs.append(d)
         self.rtlb = d
         k = 32 + (dp << 2) + (su << 1)
         d = ts.get(k)
         if d is None:
             d = ts[k] = {}
-            self.wtlbs.append(d)
         self.wtlb = d
         if self.set_tlb_cells is not None:
             self.set_tlb_cells(self.rtlb, d)
 
     def flush_tlb(self, va=None):
+        self.native.flush(self._hp)
         if va is None:
             for d in self.tlb_sets.values():
                 d.clear()
@@ -333,6 +345,10 @@ class CPU:
                 continue
             rules.append((lo, hi, cfg & 7, bool(cfg & PMP_L)))
         self.pmp_rules = rules
+        h = self._hart
+        h.npmp = len(rules)
+        for i, (lo, hi, perm, locked) in enumerate(rules):
+            h.pmp[4 * i:4 * i + 4] = [lo, hi, perm, int(locked)]
         self.flush_tlb()
 
     def pmp_allows(self, pa, need, priv):
@@ -446,20 +462,6 @@ class CPU:
         pa, level = self.translate(a, 2)
         o = pa - RAM_BASE
         if 0 <= o < self.ram_size:
-            rp = o >> 12
-            pg = self.code_pages.get(rp)
-            if pg is not None:
-                if pg[4098] < CODE_STORE_LIMIT:
-                    # store into a page holding decoded code: forget only the
-                    # handlers overlapping the written bytes, keep the page
-                    pg[4098] += 1
-                    off = o & 4095
-                    stub = pg[4097]
-                    for k in range(max((off - 2) & ~1, 0), min(off + size, 4096), 2):
-                        pg[k] = stub
-                    self._write_ram(o, size, v)
-                    return
-                self.invalidate_code(rp)    # page is mostly data now: demote it
             vpn = a >> 12
             self._tlb_add(self.wtlb, vpn, o - a)
             if level:
@@ -488,9 +490,6 @@ class CPU:
         o = pa - RAM_BASE
         if not 0 <= o < self.ram_size:
             raise Trap(7, a)
-        rp = o >> 12
-        if rp in self.code_pages:
-            self.invalidate_code(rp)
         vpn = a >> 12
         self._tlb_add(self.wtlb, vpn, o - a)
         if level:
@@ -518,8 +517,6 @@ class CPU:
                 raise Trap(7, ad)
             offs.append(o)
         for k, o in enumerate(offs):
-            if (o >> 12) in self.code_pages:
-                self.invalidate_code(o >> 12)
             self.mB[o] = (v >> (8 * k)) & 0xFF
 
     # ------------------------------------------------------------------ traps
@@ -924,7 +921,7 @@ class CPU:
         'mcountinhibit', 'mtime', 'instret', 'stimecmp', 'reservation', 'wfi')
 
     def state(self):
-        """Serialisable architectural state.  The TLBs, decoded-code pages and
+        """Serialisable architectural state.  The TLBs and
         memoryviews are rebuilt on restore, so they are deliberately absent."""
         s = {k: getattr(self, k) for k in self._STATE_SCALARS}
         s['x'] = list(self.x)
@@ -939,9 +936,8 @@ class CPU:
         for k in self._STATE_SCALARS:
             setattr(self, k, s[k])
         self.wfi = bool(self.wfi)
-        # Mutate the register lists in place: the decoder captured these exact
-        # list objects when it was built, so replacing them would leave it
-        # reading and writing an orphaned copy.
+        # Fill the register arrays in place: the decoder and the C engine hold
+        # references to these exact objects.
         self.x[:] = s['x']
         self.f[:] = s['f']
         self.pmpcfg[:] = s['pmpcfg']

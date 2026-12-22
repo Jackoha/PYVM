@@ -259,30 +259,49 @@ def t_decode(tmp):
         for k in range(1000):                   # addi x1, x0, k at successive addresses
             m.phys_write(RAM_BASE + 0x2000 + 4 * k, struct.pack('<I', (k << 20) | 0x93))
         c.pc = RAM_BASE + 0x2000
+        c.reference = True                      # the side that decodes in Python
         done = 0
         while done < 1000:
             done += c.run_batch(1000 - done)
         assert c.x[1] == 999, 'eviction broke execution: x1=%d' % c.x[1]
-        assert len(c.code_pages) <= 1
     finally:
         decode.CACHE_MAX = old
 
 
-@test('decoder: the number of decoded pages is limited')
-def t_code_pages(tmp):
-    limit = getattr(cpumod, 'CODE_PAGES_MAX', None)
-    assert limit, 'decoded pages have no limit'
-    cpumod.CODE_PAGES_MAX = 8
+@test('engine: a trap handler that itself faults cannot hang the VM')
+def t_trap_loop(tmp):
+    m = machine()
+    c = m.cpu
+    paged(m, 0)                                 # nothing is mapped
+    c.priv, c.medeleg, c.stvec, c.pc = 1, 0xB3FF, 0x1000, 0x1000
+    c.update_tlbs()
+    signal.alarm(20)                            # it used to loop inside C for ever
     try:
-        m = machine()
-        c = m.cpu
-        for k in range(40):                     # jal x0, +4096 through 40 pages
-            m.phys_write(RAM_BASE + 0x1000 * k, struct.pack('<I', 0x0000106F))
-        c.pc = RAM_BASE
-        assert c.run_batch(40) == 40
-        assert c.pc == RAM_BASE + 40 * 0x1000 and len(c.code_pages) <= 8
+        m.run(1000)
     finally:
-        cpumod.CODE_PAGES_MAX = limit
+        signal.alarm(0)
+    assert 'limit' in m.halt_reason, m.halt_reason
+
+
+@test('engine: no load, store or fetch reaches outside guest RAM')
+def t_engine_bounds(tmp):
+    m = machine()
+    c = m.cpu
+    end = RAM_BASE + m.ram_size
+    m.phys_write(RAM_BASE, struct.pack('<II', 0x0002B303, 0x0062B023))   # ld x6,(x5); sd x6,(x5)
+    for a in (0, 8, RAM_BASE - 8, RAM_BASE - 1, end - 7, end - 1, end, end + 8,
+              M64 - 7, M64, (1 << 63) + RAM_BASE, (1 << 32) + RAM_BASE):
+        for k, cause in ((0, 5), (4, 7)):
+            c.priv, c.pc, c.mcause, c.x[5] = 3, RAM_BASE + k, 0, a
+            c.update_tlbs()
+            assert c.run_batch(1) == 0 and c.mcause == cause, \
+                'access at %#x gave cause %d' % (a, c.mcause)
+    for a in (end, end - 2, RAM_BASE - 4, M64 - 3, 0):
+        m.phys_write(end - 2, b'\x03\x00')      # a 32-bit instruction cut off by the end
+        c.priv, c.pc, c.mcause = 3, a, 0
+        c.update_tlbs()
+        c.run_batch(1)
+        assert c.mcause == 1, 'fetch at %#x gave cause %d' % (a, c.mcause)
 
 
 @test('mmu: user/supervisor and read-only pages are enforced')
@@ -294,7 +313,7 @@ def t_perms(tmp):
     c.priv = 0
     c.update_tlbs()
     assert faults(c.load_slow, 0, 8) == 13, 'user read a supervisor page'
-    assert faults(c.fetch_page, 0) == 12, 'user executed a supervisor page'
+    assert faults(c.fetch, 0) == 12, 'user executed a supervisor page'
     paged(m, 0xD3)                              # user, read-only
     c.priv = 0
     c.update_tlbs()
@@ -304,7 +323,7 @@ def t_perms(tmp):
     c.mstatus &= ~cpumod.SUM
     c.update_tlbs()
     assert faults(c.load_slow, 0, 8) == 13, 'kernel read a user page without SUM'
-    assert faults(c.fetch_page, 0) == 12, 'kernel executed a user page'
+    assert faults(c.fetch, 0) == 12, 'kernel executed a user page'
 
 
 @test('mmu: reserved page-table bits fault')
@@ -333,7 +352,7 @@ def t_pmp(tmp):
     assert faults(c.load_slow, RAM_BASE + 0x100, 8) == 5, 'kernel read firmware memory'
     assert faults(c.store_slow, RAM_BASE + 0x100, 8, 0) == 7, 'kernel wrote firmware memory'
     assert faults(c.amo_offset, RAM_BASE + 0x100) == 7
-    assert faults(c.fetch_page, RAM_BASE) == 1
+    assert faults(c.fetch, RAM_BASE) == 1
     assert faults(c.load_slow, RAM_BASE + 0x10000, 8) is None
     # page tables placed in firmware memory must not be walked either
     c.satp = (8 << 60) | (RAM_BASE >> 12)

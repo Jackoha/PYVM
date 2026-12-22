@@ -29,10 +29,9 @@ class VirtioNet(VirtioMMIO):
     device_id = 1
     num_queues = 2
 
-    def __init__(self, machine, irq, backend, dump=None):
+    def __init__(self, machine, irq, backend):
         super().__init__(machine, irq)
         self.backend = backend
-        self.dump = dump
         self.pending = collections.deque()
         self.rx_packets = self.tx_packets = 0
         self.rx_dropped = self.tx_dropped = 0
@@ -74,9 +73,6 @@ class VirtioNet(VirtioMMIO):
         if self.backend is not None:
             self.backend.close()
             self.backend = None
-        if self.dump is not None:
-            self.dump.close()
-            self.dump = None
 
     # ------------------------------------------------------------------ guest -> host
     def handle(self, qi, descs):
@@ -90,8 +86,6 @@ class VirtioNet(VirtioMMIO):
         if len(data) > hdr:
             f = data[hdr:]
             self.tx_packets += 1
-            if self.dump is not None:
-                self.dump.write(f)
             self.backend.send(f)
         else:
             self.tx_dropped += 1
@@ -116,8 +110,6 @@ class VirtioNet(VirtioMMIO):
             f = backend.recv()
             if f is None:
                 break
-            if self.dump is not None:
-                self.dump.write(f)
             if len(self.pending) >= RX_LIMIT:
                 self.rx_dropped += 1
                 continue

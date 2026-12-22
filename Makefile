@@ -2,18 +2,17 @@
 # just `python -m pyvm`.
 #
 #   make busybox                      download a static riscv64 busybox
+#   make apk-static                   download Alpine's static apk + its keys
 #   make rootfs                       build rootfs.cpio (initramfs) and disk.img (ext4)
 #   make kernel LINUX=../linux-6.1.74 build Image from your Linux source tree
+#                                     (KERNEL_OUT=Image-mine names it otherwise)
 #   make kernels                      list the Linux versions kernel.org offers
 #   make get-kernel VER=6.6.162       download that version -> Image-6.6.162
-#   make run                          boot Image + rootfs.cpio
-#   make run-disk                     boot Image with disk.img as the root filesystem
+#   make run                          build what is missing and open the window
 #   make alpine                       build alpine.img (Alpine Linux: apk, curl)
 #   make claude                       build claude.img (Alpine edge + Node + Claude Code)
 #   make apk PKG="htop jq"            install packages into alpine.img from the HOST
 #                                     (seconds, instead of minutes inside the VM)
-#   make run-alpine                   boot Alpine (a package manager in the guest)
-#   make run NET='user,hostfwd=tcp::8080-:80'   boot with a host port forwarded in
 #   make test                         boot, run shell checks, power off (headless)
 #   make test-net                     the same, plus the network checks
 #   make test-slirp                   test the network stack alone (no kernel needed)
@@ -22,39 +21,61 @@
 #   make test-snapshot-boot           boot, freeze a RAM-only file, resume, find it
 #   make test-memsafe                 check a hostile guest stays contained
 #   make test-applets                 check busybox's applet table can be read
+#   make test-apk                     check the guest's apk installs where it lasts
+#   make test-core                    the C engine agrees with the Python reference
+#   make test-security                more hostile input: images, packets, rings
 #   make boot-phases                  where a boot spends its instructions
 
 PYTHON  ?= python3
 LINUX   ?= linux-6.1.74
 CONFIG  ?= tiny
 MEM     ?= 128
-IMAGE   ?= Image
-NET     ?= user
+# Prefer ./Image, else the newest Image-<version> that tools/get_kernel.py
+# left here, so the tests do not ignore a kernel you fetched.
+IMAGE   ?= $(firstword $(shell ls -t Image Image-* 2>/dev/null) Image)
+# Where `make kernel` writes.  Kept separate from IMAGE, which resolves to a
+# kernel that already exists -- building would otherwise overwrite it.
+KERNEL_OUT ?= Image
 
-.PHONY: busybox rootfs kernel kernels get-kernel alpine apk \
-	run run-disk run-alpine \
+.PHONY: busybox apk-static rootfs kernel kernels get-kernel alpine claude apk run \
 	test test-net test-slirp test-persist test-launcher test-gui test-snapshot \
-	test-snapshot-boot test-memsafe test-applets boot-phases
+	test-snapshot-boot test-memsafe test-security test-core test-applets test-apk \
+	boot-phases
 
 busybox: busybox.static
 busybox.static:
 	$(PYTHON) tools/get_busybox.py -o $@
 
+# Alpine's package manager and the keys it checks downloads against; mkrootfs
+# bakes them into every root filesystem, so `apk add` works in the guest.
+apk-static: apk.static
+apk.static:
+	$(PYTHON) tools/get_apk.py -o $@ --keys apk-keys
+
 rootfs: rootfs.cpio disk.img
-rootfs.cpio: busybox.static tools/mkrootfs.py
+rootfs.cpio: busybox.static apk.static tools/mkrootfs.py
 	$(PYTHON) tools/mkrootfs.py --busybox busybox.static --cpio rootfs.cpio
 
 # disk.img holds whatever the guest wrote, so it is built once and then left
 # alone -- delete it yourself to start over.  (run.sh has always done this;
 # the rule above used to build both, which meant touching tools/mkrootfs.py
-# was enough to make `make run` overwrite the disk and lose the guest's files.)
-disk.img:
+# was enough to overwrite the disk and lose the guest's files.)
+disk.img: | busybox.static apk.static
 	$(PYTHON) tools/mkrootfs.py --busybox busybox.static --ext4 $@ --size 64
 
 kernel:
-	tools/build_linux.sh $(LINUX) $(CONFIG) $(abspath $(IMAGE))
+	tools/build_linux.sh $(LINUX) $(CONFIG) $(abspath $(KERNEL_OUT))
 
-# Fetch a kernel version from kernel.org and build it (also on `g` in the menu).
+# Only reached when there is no kernel image at all; make's own message for a
+# missing prerequisite does not say what to do about it.
+Image:
+	@echo 'No kernel image here.  Either fetch one:'                    >&2
+	@echo '    make get-kernel VER=6.6.162      (see: make kernels)'    >&2
+	@echo 'or build one from a source tree:'                            >&2
+	@echo '    make kernel LINUX=/path/to/linux-6.1.74'                 >&2
+	@exit 1
+
+# Fetch a kernel version from kernel.org and build it.
 kernels:
 	$(PYTHON) tools/get_kernel.py --list
 
@@ -76,14 +97,8 @@ apk: alpine.img
 	@test -n "$(PKG)" || { echo 'usage: make apk PKG="htop jq"'; exit 1; }
 	$(PYTHON) tools/mkalpine.py --into alpine.img $(patsubst %,--pkg %,$(PKG))
 
-run: $(IMAGE) rootfs.cpio
-	$(PYTHON) -m pyvm -k $(IMAGE) -i rootfs.cpio -m $(MEM) --net $(NET)
-
-run-disk: $(IMAGE) disk.img
-	$(PYTHON) -m pyvm -k $(IMAGE) -d disk.img -m $(MEM) --net $(NET)
-
-run-alpine: $(IMAGE) alpine.img
-	$(PYTHON) -m pyvm -k $(IMAGE) -d alpine.img -m 256 --net $(NET)
+run:
+	./run.sh
 
 test: $(IMAGE) rootfs.cpio
 	$(PYTHON) tests/boot_linux.py --kernel $(IMAGE) --initrd rootfs.cpio --mem $(MEM)
@@ -114,6 +129,15 @@ test-memsafe:
 
 test-applets:
 	$(PYTHON) tests/test_applets.py
+
+test-apk:
+	$(PYTHON) tests/test_apk.py
+
+test-core:
+	$(PYTHON) tests/test_core.py
+
+test-security:
+	$(PYTHON) tests/test_security.py
 
 boot-phases: $(IMAGE) rootfs.cpio
 	$(PYTHON) tests/boot_phases.py --kernel $(IMAGE) --initrd rootfs.cpio \

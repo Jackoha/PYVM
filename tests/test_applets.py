@@ -105,8 +105,12 @@ def cpio_entries(data):
 
 
 def build_cpio(**kw):
+    # no_apk by default: these tests are about the applet links, and baking in
+    # a 3 MiB apk.static for each one would only make them slow.
     a = types.SimpleNamespace(busybox=BUSYBOX, init=None, dir=[],
-                              no_applets=False, applets_made=0)
+                              no_applets=False, applets_made=0,
+                              no_apk=True, apk='apk.static', apk_keys='apk-keys',
+                              apk_keys_added=0)
     for k, v in kw.items():
         setattr(a, k, v)
     w = mkrootfs.CpioWriter()

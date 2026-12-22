@@ -1163,10 +1163,7 @@ def build(cpu):
         h = cache.get(insn)
         if h is None:
             if len(cache) >= CACHE_MAX:
-                # a guest can invent billions of instruction words; decoded
-                # pages hold references to handlers, so they have to go too
-                cache.clear()
-                cpu.drop_code()
+                cache.clear()       # a guest can invent billions of instruction words
             if (insn & 3) == 3:
                 h = decode32(insn)
             else:

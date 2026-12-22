@@ -1,4 +1,8 @@
-"""pyvm command line:  python -m pyvm --kernel Image [--initrd rootfs.cpio] ..."""
+"""pyvm command line.
+
+    python -m pyvm                    open the window and choose a machine
+    python -m pyvm -k Image -d x.img  boot straight away (what the window does)
+"""
 
 import argparse
 import sys
@@ -13,28 +17,18 @@ from .errors import VMError
 def parse_args(argv):
     p = argparse.ArgumentParser(
         prog='python -m pyvm',
-        description='RISC-V RV64GC virtual machine written in Python. Boots Linux.',
+        description='RISC-V RV64GC virtual machine that boots Linux. With no arguments '
+                    'it opens a window to choose a machine from.',
         epilog='network backends:\n' + netbackend.describe_options(),
         formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('-k', '--kernel', help='Linux kernel: arch/riscv/boot/Image (or a vmlinux ELF)')
     p.add_argument('-i', '--initrd', help='initramfs / initrd image')
     p.add_argument('-d', '--disk', help='raw disk image, appears as /dev/vda')
-    p.add_argument('--disk-ro', action='store_true', help='attach the disk read-only')
     p.add_argument('-a', '--append', help='kernel command line (replaces the default)')
     p.add_argument('-m', '--mem', type=int, default=128, help='RAM size in MiB (default 128)')
-    p.add_argument('--dtb', help='use this device tree blob instead of the generated one')
-    p.add_argument('--dump-dtb', metavar='FILE', help='write the generated device tree and exit')
-    p.add_argument('-M', '--menu', action='store_true',
-                   help='choose kernel, root filesystem and options from a menu first '
-                        '(the default when run with no arguments on a terminal)')
-    p.add_argument('--gui', action='store_true',
-                   help='choose from a desktop window instead of the text menu '
-                        '(needs Tk and a display); lists frozen machines to resume')
     p.add_argument('-n', '--net', default='user', metavar='SPEC',
                    help='network backend: user[,OPT=VAL...], tap[,...] or none '
                         '(default: user); see below')
-    p.add_argument('--net-dump', metavar='FILE',
-                   help='write every frame the NIC sees to FILE in pcap format')
     p.add_argument('--bios', help='M-mode firmware (e.g. OpenSBI fw_jump.bin) instead of the '
                                   'built-in Python SBI')
     p.add_argument('--bare', metavar='ELF', help='run a bare-metal program in M-mode '
@@ -49,20 +43,6 @@ def parse_args(argv):
     if not (a.kernel or a.bare or a.resume):
         p.error('need --kernel (Linux), --bare (bare-metal program) or --resume')
     return a
-
-
-def make_net(a):
-    """Build the network backend, or None when there is to be no NIC."""
-    if a.bare or a.net is None:
-        return None, None
-    backend = netbackend.create(a.net)
-    if backend is None:
-        return None, None
-    dump = None
-    if a.net_dump:
-        from .net.pcap import PcapWriter
-        dump = PcapWriter(a.net_dump)
-    return backend, dump
 
 
 def resume(console, a):
@@ -94,74 +74,50 @@ def default_bootargs(a):
     return args
 
 
-def read(path):
-    with open(path, 'rb') as f:
-        return f.read()
-
-
-def pick_from_menu(argv):
-    """Resolve the boot menu into an argument list, or None if it was cancelled.
-
-    Arguments given alongside --menu/--gui are kept and placed after the chosen
-    ones, so they still win -- `--menu -m 512` boots the choice with 512 MiB."""
-    gui = '--gui' in argv
-    rest = [x for x in argv if x not in ('--menu', '-M', '--gui')]
-    asked = len(rest) != len(argv)
-    if not asked and rest:
-        return rest
-    if not asked and not interactive():
-        return rest                     # no menu without a terminal: let argparse complain
-    if gui:
-        from .gui import choose
-    else:
-        from .launcher import choose
-    picked = choose('.')
-    if picked is None:
-        return None
-    return picked + rest
-
-
-def interactive():
+def read(path, limit):
     try:
-        return sys.stdin.isatty() and sys.stderr.isatty()
-    except (AttributeError, ValueError):
-        return False
+        with open(path, 'rb') as f:
+            data = f.read(limit + 1)
+    except OSError as e:
+        raise VMError('cannot read %r: %s' % (path, e.strerror))
+    if len(data) > limit:
+        raise VMError('%s is larger than guest RAM (%d bytes)' % (path, limit))
+    return data
 
 
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
-    argv = pick_from_menu(argv)
-    if argv is None:
-        sys.stderr.write('pyvm: cancelled\n')
-        return 0
+    if not argv:
+        from .gui import choose
+        try:
+            argv = choose('.')
+        except VMError as e:
+            sys.stderr.write('pyvm: %s\n' % e)
+            return 1
+        if argv is None:
+            return 0                        # the window was closed
     a = parse_args(argv)
     console = Console()
     code = 1
     m = None
+    backend = None
     netstats = None
     t0 = time.monotonic()
     try:
         if a.resume:
             m, backend = resume(console, a)
         else:
-            backend, dump = make_net(a)
-            m = Machine(console, mem_mb=a.mem, disk=a.disk, disk_readonly=a.disk_ro,
-                        realtime=not a.no_realtime, net=backend, net_dump=dump)
+            backend = None if a.bare else netbackend.create(a.net)
+            m = Machine(console, mem_mb=a.mem, disk=a.disk,
+                        realtime=not a.no_realtime, net=backend)
+            limit = m.ram_size
             if a.bare:
-                m.boot_bare(read(a.bare))
+                m.boot_bare(read(a.bare, limit))
             else:
                 bootargs = a.append if a.append is not None else default_bootargs(a)
-                if a.dump_dtb:
-                    m.boot_linux(read(a.kernel), read(a.initrd) if a.initrd else None, bootargs)
-                    blob = m.dtb_blob
-                    with open(a.dump_dtb, 'wb') as f:
-                        f.write(blob)
-                    console.close()
-                    print('wrote %s (%d bytes)' % (a.dump_dtb, len(blob)))
-                    return 0
-                m.boot_linux(read(a.kernel), read(a.initrd) if a.initrd else None, bootargs,
-                             dtb=read(a.dtb) if a.dtb else None,
-                             bios=read(a.bios) if a.bios else None)
+                m.boot_linux(read(a.kernel, limit),
+                             read(a.initrd, limit) if a.initrd else None, bootargs,
+                             bios=read(a.bios, limit) if a.bios else None)
                 m.snap_meta = {'root': '.', 'net': a.net or '', 'kernel': a.kernel or ''}
                 if console.tty:
                     sys.stderr.write('pyvm: RISC-V RV64GC, %d MiB RAM. '
@@ -185,6 +141,8 @@ def main(argv=None):
         if m is not None:
             netstats = m.net.stats() if m.net is not None else None
             m.close()
+        elif backend is not None:
+            backend.close()                 # the board could not be built
         console.close()
     if a.stats and m is not None:
         dt = time.monotonic() - t0

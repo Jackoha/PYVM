@@ -20,8 +20,10 @@ provides them.
 """
 
 import argparse
+import glob
 import gzip
 import os
+import posixpath
 import re
 import shutil
 import stat
@@ -62,7 +64,25 @@ fi
 rootdev=$(awk '$2 == "/" { print $1; exit }' /proc/mounts)
 case "$rootdev" in
     /dev/*) store="$rootdev - changes are saved" ;;
-    *)      store="initramfs (RAM) - changes are LOST at poweroff; boot with --disk to keep them" ;;
+    *)
+        # The root is RAM, so nothing written to it outlasts the VM.  When a
+        # disk was attached as well (-i rootfs.cpio -d disk.img), mount it:
+        # that gives this boot somewhere that does last, and it is where apk
+        # installs to (see /usr/bin/apk).
+        store="initramfs (RAM) - changes are LOST at poweroff"
+        if [ -b /dev/vda ] && mount -t ext4 /dev/vda /persist 2>/dev/null; then
+            mkdir -p /persist/lib /persist/usr/lib /persist/var/cache/apk
+            # A musl program names its loader by absolute path, so /lib has to
+            # lead into the disk or an installed program cannot start at all;
+            # its shared libraries are then found through LD_LIBRARY_PATH.
+            ln -sf /persist/lib/ld-musl-riscv64.so.1 /lib/ld-musl-riscv64.so.1
+            PATH="$PATH:/persist/usr/sbin:/persist/usr/bin:/persist/sbin:/persist/bin"
+            export LD_LIBRARY_PATH=/persist/lib:/persist/usr/lib
+            store="$store, but /persist is /dev/vda and IS saved (apk installs there)"
+        else
+            store="$store; attach a disk (-d disk.img) for /persist and apk"
+        fi
+        ;;
 esac
 echo
 echo "Welcome to Linux on pyvm (RISC-V RV64GC emulated in Python)"
@@ -114,6 +134,57 @@ esac
 exit 0
 '''
 
+APK_WRAPPER = r'''#!/bin/sh
+# apk on pyvm: Alpine's package manager, aimed at a filesystem that lasts.
+#
+# Where it installs depends on how this VM was booted:
+#
+#   root on a disk (alpine.img, disk.img)  straight into /, the way apk normally
+#                                      works -- the root already persists
+#   root in RAM (the initramfs)        into /persist, the disk image /init
+#                                      mounted; installing into a RAM root
+#                                      would not outlast the poweroff
+#
+# For the second case /init also puts /persist's directories on PATH and
+# points the musl loader into it, so a program installed here runs by name
+# just as it would on a disk root.
+#
+# The repositories are plain http on purpose.  apk checks every index and
+# every package against the RSA public keys in /etc/apk/keys, so what makes a
+# download trustworthy is its signature, not the transport -- and TLS inside
+# an emulator running at a couple of MIPS costs far more than it adds here.
+set -e
+case "$(awk '$2 == "/" { print $1; exit }' /proc/mounts)" in
+    /dev/*) root=/ ;;
+    *)
+        if grep -q ' /persist ' /proc/mounts; then
+            root=/persist
+        else
+            echo "apk: the root filesystem is RAM and there is no disk mounted" >&2
+            echo "     at /persist, so anything installed now would be gone at" >&2
+            echo "     the next poweroff.  Boot with a disk attached:" >&2
+            echo "       ./run.sh    (attaches disk.img for you)" >&2
+            echo "       python3 -m pyvm -k Image -i rootfs.cpio -d disk.img" >&2
+            exit 1
+        fi
+        ;;
+esac
+# A fresh disk has no package database; create it on first use.
+[ -e "$root/lib/apk/db/installed" ] || set -- --initdb "$@"
+# The keys and the repository list are read from this root filesystem (absolute
+# paths are not relative to --root), so one copy serves both cases above.
+exec /sbin/apk.static --root "$root" \
+    --repositories-file /etc/apk/repositories \
+    --keys-dir /etc/apk/keys \
+    --cache-dir "$root/var/cache/apk" "$@"
+'''
+
+# Alpine's index and packages are signed, and apk verifies them against
+# /etc/apk/keys; see the note in APK_WRAPPER about why these are not https.
+APK_REPOSITORIES = b"""http://dl-cdn.alpinelinux.org/alpine/v3.20/main
+http://dl-cdn.alpinelinux.org/alpine/v3.20/community
+"""
+
 RESOLV_CONF = b"""# pyvm's user-mode networking answers DNS on 10.0.2.3.
 # udhcpc rewrites this file from the DHCP lease.
 nameserver 10.0.2.3
@@ -126,6 +197,8 @@ HOSTS = b"""127.0.0.1\tlocalhost
 """
 
 DIRS = ('bin', 'sbin', 'dev', 'etc', 'proc', 'sys', 'tmp', 'root', 'mnt', 'run',
+        'lib', 'persist', 'var', 'var/cache',
+        'etc/apk', 'etc/apk/keys',
         'usr', 'usr/bin', 'usr/sbin', 'usr/share', 'usr/share/udhcpc')
 
 # ------------------------------------------------------------------ applets
@@ -277,17 +350,33 @@ class DirWriter:
     def __init__(self, root):
         self.root = root
 
-    def _p(self, name):
-        return os.path.join(self.root, name.lstrip('/'))
+    def _p(self, name, follow=False):
+        # The interface uses guest-absolute names, but parent components in the
+        # host staging tree must never redirect a write through a symlink.
+        rel = posixpath.normpath(name.lstrip('/'))
+        if rel in ('', '.', '..') or rel.startswith('../'):
+            raise ValueError('unsafe root filesystem path %r' % name)
+        root = os.path.realpath(self.root)
+        path = os.path.join(root, *rel.split('/'))
+        check = os.path.realpath(path if follow else os.path.dirname(path))
+        if os.path.commonpath((root, check)) != root:
+            raise ValueError('root filesystem path escapes through a symlink: %r' % name)
+        return path
 
     def dir(self, name, perm=0o755):
-        os.makedirs(self._p(name), exist_ok=True)
-        os.chmod(self._p(name), perm)
+        path = self._p(name)
+        if os.path.islink(path):
+            os.remove(path)
+        os.makedirs(path, exist_ok=True)
+        os.chmod(path, perm)
 
     def file(self, name, data, perm=0o644):
-        with open(self._p(name), 'wb') as f:
+        path = self._p(name)
+        if os.path.lexists(path):
+            os.remove(path)
+        with open(path, 'wb') as f:
             f.write(data)
-        os.chmod(self._p(name), perm)
+        os.chmod(path, perm)
 
     def symlink(self, name, target):
         if os.path.lexists(self._p(name)):
@@ -316,6 +405,36 @@ def add_tree(w, root):
                     w.file(name, f.read(), stat.S_IMODE(st.st_mode))
 
 
+def add_apk(w, a):
+    """Bake Alpine's static apk into the image, so the guest can install things.
+
+    Three parts have to be present for `apk add` to work in the guest: the
+    statically linked binary (it must run in a root filesystem that has no
+    libraries yet), the RSA public keys every index and package is checked
+    against, and the list of repositories.  tools/get_apk.py fetches the first
+    two; returns the number of keys installed, or 0 if apk was left out."""
+    if not os.path.exists(a.apk):
+        sys.stderr.write('mkrootfs: %s not found; the guest will have no apk '
+                         '(run tools/get_apk.py to fetch it)\n' % a.apk)
+        return 0
+    keys = sorted(glob.glob(os.path.join(a.apk_keys, '*.pub'))) \
+        if os.path.isdir(a.apk_keys) else []
+    if not keys:
+        sys.stderr.write('mkrootfs: no signing keys in %s/; leaving apk out, since '
+                         'without them it would refuse every package it fetches\n'
+                         % a.apk_keys)
+        return 0
+    with open(a.apk, 'rb') as f:
+        w.file('sbin/apk.static', f.read(), 0o755)
+    for k in keys:
+        with open(k, 'rb') as f:
+            w.file('etc/apk/keys/' + os.path.basename(k), f.read())
+    w.file('etc/apk/repositories', APK_REPOSITORIES)
+    w.file('etc/apk/arch', b'riscv64\n')
+    w.file('usr/bin/apk', APK_WRAPPER.encode(), 0o755)
+    return len(keys)
+
+
 def populate(w, a):
     for d in DIRS:
         w.dir(d, 0o1777 if d == 'tmp' else 0o755)
@@ -338,11 +457,14 @@ def populate(w, a):
         w.file('etc/hosts', HOSTS)
         w.file('etc/resolv.conf', RESOLV_CONF)
         w.file('usr/share/udhcpc/default.script', UDHCPC_SCRIPT.encode(), 0o755)
+        if not a.no_apk:
+            a.apk_keys_added = add_apk(w, a)
         if not a.no_applets:
             # after the files above, so none of them is overwritten by an
             # applet of the same name -- in particular /sbin/init, which is
             # the disk root's entry point and also a busybox applet.
-            made = {'bin/busybox', 'bin/sh', 'init', 'sbin/init'}
+            made = {'bin/busybox', 'bin/sh', 'init', 'sbin/init',
+                    'usr/bin/apk', 'sbin/apk.static'}
             a.applets_made = add_applets(w, blob, made)
     for d in a.dir:
         add_tree(w, d)
@@ -365,7 +487,10 @@ def chown_root(image, tree):
 
 
 def applet_note(a):
-    return ', %d busybox applet links' % a.applets_made if a.applets_made else ''
+    note = ', %d busybox applet links' % a.applets_made if a.applets_made else ''
+    if getattr(a, 'apk_keys_added', 0):
+        note += ', apk (%d keys)' % a.apk_keys_added
+    return note
 
 
 def main():
@@ -373,6 +498,14 @@ def main():
     p.add_argument('--busybox', help='statically linked riscv64 busybox (see tools/get_busybox.py)')
     p.add_argument('--init', help='custom init script (default: start a busybox shell)')
     p.add_argument('--dir', action='append', default=[], help='extra directory tree to add (repeatable)')
+    p.add_argument('--apk', default='apk.static', metavar='FILE',
+                   help='static riscv64 apk to bake in (default: ./apk.static, '
+                        'see tools/get_apk.py)')
+    p.add_argument('--apk-keys', default='apk-keys', metavar='DIR',
+                   help="directory of Alpine's package-signing keys "
+                        '(default: ./apk-keys)')
+    p.add_argument('--no-apk', action='store_true',
+                   help='do not install apk, even if apk.static is there')
     p.add_argument('--no-applets', action='store_true',
                    help="do not pre-make busybox's applet links; let the guest run"
                         ' `busybox --install -s` at boot instead (which costs it'
@@ -383,6 +516,7 @@ def main():
     p.add_argument('--size', type=int, default=64, help='ext4 image size in MiB (default 64)')
     a = p.parse_args()
     a.applets_made = 0
+    a.apk_keys_added = 0
     if not (a.busybox or a.dir):
         p.error('need --busybox and/or --dir')
     if not (a.cpio or a.ext4):

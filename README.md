@@ -2,10 +2,14 @@
 
 # pyvm — a RISC-V virtual machine in Python that boots Linux
 
-pyvm is a full-system emulator written in pure Python (no C extensions, no
-dependencies beyond the standard library). It emulates a 64-bit RISC-V board
-closely modelled on QEMU's `virt` machine, so a stock Linux kernel boots on it
-to a shell.
+pyvm is a full-system emulator of a 64-bit RISC-V board closely modelled on
+QEMU's `virt` machine, so a stock Linux kernel boots on it to a shell, in about
+half a second. You start and resume machines from a small desktop window.
+
+The guest's instructions run in a C engine (`pyvm/native/core.c`) that pyvm
+compiles the first time it runs, so it needs a C compiler. The board around it
+-- devices, firmware, networking, snapshots, the window -- is Python, using
+nothing beyond the standard library.
 
 ## Architecture
 
@@ -43,10 +47,39 @@ The device tree is generated in Python at boot (no `dtc` needed). Linux sees:
 ```
 
 That is all: it downloads and verifies Linux 6.1.74, builds the kernel, fetches
-busybox, creates the root filesystems and boots, skipping any step whose output
-already exists. Options: `--disk` (boot from the ext4 disk), `--defconfig`
-(stock kernel config), `--rebuild`, `--build-only`, `--mem N`, `--net SPEC`,
-`--hostfwd SPEC` (forward a host port into the guest), `-- <pyvm args>`.
+busybox, builds the root filesystems and opens [the window](#the-window), skipping
+any step whose output already exists. Pick **Boot** and Linux runs in the terminal
+you started from.
+
+**The default root is Alpine Linux on an ext4 disk**, which is the combination
+that makes the VM usable rather than just bootable:
+
+- what you do in it is **still there next time** -- an initramfs root is RAM and
+  is gone at poweroff;
+- it comes with a **full userland** -- `curl`, CA certificates, a real `/etc` --
+  rather than one busybox binary, so `apk add <package>` lands in a system that
+  already works the way packages expect (`make apk PKG=...` can also install
+  from the host in seconds instead of minutes --
+  [see below](#install-from-the-host-not-inside-the-guest)).
+
+It costs about 30 MiB downloaded once. Then the window opens; the other roots are
+one choice away in it:
+
+| Root filesystem | |
+|---|---|
+| `alpine.img` | Alpine on disk: files kept, `apk` works (the default) |
+| `disk.img` | busybox on disk: files kept, `apk` works |
+| `rootfs.cpio` | busybox in RAM, with `disk.img` mounted at `/persist`, which is where `apk` installs and files are kept |
+
+Every one of them has `apk`: it is baked into each root filesystem pyvm builds
+(see [Installing software](#installing-software-curl-apk-and-friends)), so
+whichever you boot, `apk add <package>` works and what you install is still
+there next time.
+
+`./run.sh --rebuild` rebuilds the kernel and `--build-only` stops before the
+window. A kernel fetched with `make get-kernel` is named after its version
+(`Image-6.6.162`); the window lists every image it finds, and `./run.sh` does not
+build another kernel from source when one is there.
 
 The guest comes up with a working network ([below](#networking)): it asks pyvm's
 built-in DHCP server for an address, so `ping`, `wget` and `nslookup` work in the
@@ -54,7 +87,8 @@ shell without any setup.
 
 ### Doing it by hand
 
-Requires Python ≥ 3.8 (tested on CPython 3.13 and PyPy 3.11) on Linux, macOS or WSL.
+Requires Python ≥ 3.8 with Tk (`python3-tk`), a C compiler (`gcc` or `clang`) and
+a display; tested with CPython 3.13 on WSL. The commands below need no display.
 
 ```sh
 # 1. userspace: static busybox for riscv64 (from Alpine) -> initramfs + ext4 disk
@@ -69,8 +103,6 @@ python3 -m pyvm -k Image -i rootfs.cpio        # initramfs root
 python3 -m pyvm -k Image -d disk.img           # or: ext4 root on /dev/vda
 python3 -m pyvm -k Image -i rootfs.cpio --net user,hostfwd=tcp::8080-:80
 ```
-
-Or use `make busybox rootfs`, `make kernel`, `make run`.
 
 The repository holds source only. The Linux tarball, `Image`, `busybox.static`,
 `rootfs.cpio` and `disk.img` are downloaded or built on demand and are listed in
@@ -159,124 +191,42 @@ directory already has it applied.
 
 **Prebuilt Image:** just pass it with `-k`.
 
-## The boot menu
+## The window
 
-Run pyvm with no arguments on a terminal and it asks what to boot instead of
-printing a usage error:
-
-```sh
-python3 -m pyvm          # or: ./run.sh --menu,  or: python3 -m pyvm --menu
-```
-
-```
-pyvm  --  RISC-V RV64GC virtual machine in Python
-
- Saved VM            alpine-box             open "alpine-box"  --  alpine.img, 512 MiB
- Kernel              Image                  Linux 6.1.74 #3 Oct  5, 4M
- Root filesystem     alpine.img             Alpine 3.20.10, ext4 disk, 512M  --  disk: ...
- Memory              256 MiB                256 MiB of guest RAM
- Network             user                   NAT gateway in Python, no privileges needed
- Disk read-only      off
- Real time           on
- Print stats         off
- Kernel cmdline      (default)
- Capture to pcap     (off)
- Stop after N insns  (no limit)
-
- python3 -m pyvm -k ./Image -d ./alpine.img -m 256 --net user
- ↑↓ move  ←→ change  enter boot  e edit  g kernel  w save-vm  x del-vm  s default  q quit
-```
-
-It finds the kernels and root filesystems in the directory and says what each
-one is: the **Linux version and build date** read out of every kernel image, and
-the **distribution** read out of every disk image, so picking a version is a
-matter of arrowing through them. The line above the keys is the command the menu
-stands for, so the flags stay discoverable rather than being hidden behind a UI.
-
-Choices are remembered in `.pyvm-launcher.json`, along with the probe results so
-the menu opens instantly next time. Arguments given with `--menu` still win, so
-`python3 -m pyvm --menu -m 512` boots the menu's choice with different memory.
-Anything that would stop the guest booting -- no kernel, a nonsense instruction
-limit -- is refused with a reason instead of failing after the screen clears.
-
-With arguments, or when stdin is not a terminal, pyvm behaves exactly as before,
-so scripts and the test suite are unaffected. `tests/test_launcher.py` covers
-the menu without needing a terminal.
-
-### A desktop window
-
-If you would rather point and click, `python3 -m pyvm --gui` (or `./run.sh
---gui`) opens a small window instead of the text menu -- styled, for the fun of
-it, after Claude:
+`./run.sh`, or `python3 -m pyvm` with no arguments, opens it -- styled, for the
+fun of it, after Claude:
 
 ![the pyvm window](docs/gui.png)
 
 On the left you pick a kernel, a root filesystem, memory and networking and press
-**Boot**, or save the lot as a named VM; on the right every machine you have
-*frozen* is listed, and **Resume** thaws one. It is only a front end: choosing
-something closes the window and hands the same command line to pyvm, so the Linux
-console then runs in the terminal you launched from. It needs Tk (`python3-tk`)
-and a display; without either, pyvm quietly falls back to the text menu. The
-settings and named VMs are the very same ones the text menu uses.
+**Boot**. pyvm reads the **Linux version and build date** out of every kernel
+image and the **distribution** out of every disk image it finds, so you can tell
+them apart. On the right is every machine you have
+[*frozen*](#freezing-a-machine-snapshots); **Resume** thaws one.
+
+Choosing something closes the window, and the Linux console then runs in the
+terminal you launched from. The last choice is remembered in
+`.pyvm-launcher.json`. The window only builds an ordinary
+[command line](#command-line), so scripts can boot a machine without it.
 
 ### Naming a VM, and reopening it
 
-Set a machine up the way you like it -- a kernel, a disk, how much RAM, which
-network -- then press **`w`** and give it a name. It joins the **`Saved VM`**
-row at the top of the menu, and from then on the arrows reopen it, restoring
-every setting at once; **`x`** forgets the one shown there. Saved VMs live in
-`.pyvm-launcher.json` next to the images, so they are still there next session:
-
-```
- Saved VM   alpine-box   open "alpine-box"  --  alpine.img, 512 MiB
-```
+Set a machine up the way you like it, press **Save as VM...** and give it a name.
+It joins the **Saved VM** list, and choosing it there restores every setting.
 
 A saved VM is a *configuration*, not a frozen machine -- it remembers what to
 boot and how, not the contents of RAM. What it keeps between boots is therefore
 whatever its root filesystem keeps: point one at a disk image (`disk.img`,
 `alpine.img`, ...) and the files you created are still there when you reopen it;
-point one at an initramfs and only the settings return, because that root lives
-in RAM (see [Keeping your files](#keeping-your-files)). To keep two VMs
-truly independent, give each its own disk -- `tools/mkrootfs.py --ext4 work.img`
-makes another one.
-
-The same works without a terminal: `w`, `x` and a numbered `Saved VM` row are
-offered in the plain-text menu too.
+point one at an initramfs and only the settings return (see
+[Keeping your files](#keeping-your-files)). To keep two VMs truly independent,
+give each its own disk -- `tools/mkrootfs.py --ext4 work.img` makes another one.
 
 ### Choosing a Linux version, and fetching it
 
-Press **`g`** in the menu and it asks kernel.org what it is publishing, then
-downloads, verifies and builds the version you pick -- and comes back with the
-new image selected, ready to boot:
-
-```
-  Linux versions kernel.org is publishing:
-
-     1) 7.3.5        stable     2026-11-17
-     2) 7.2.15       stable     2026-11-01  (end of life)
-     3) 6.18.64      longterm   2026-11-17
-     4) 6.12.118     longterm   2026-11-17
-     5) 6.6.162      longterm   2026-11-06  (built here already)
-     6) 6.1.192      longterm   2026-11-06
-
-  Those are only the newest of each series.  Type a series to see
-  every release in it: 7.3, 7.2, 6.18, 6.12, 6.6, 6.1, 5.15, 5.10
-  -- or an older one (6.4, 5.4, ...).
-
-  number, version, series, or Enter to go back: 6.6
-```
-
-Naming a series lists everything in it, and any of those can be picked by
-number or by name:
-
-```
-  Linux 6.6 -- 163 releases, newest first:
-
-     1) 6.6.162      2) 6.6.161      3) 6.6.160      4) 6.6.159      5) 6.6.158
-     6) 6.6.157      7) 6.6.156      8) 6.6.155      9) 6.6.154     10) 6.6.153
-     ...
-        (and 103 older, back to 6.6 -- type the one you want)
-```
+`tools/get_kernel.py` asks kernel.org what it is publishing, then downloads,
+verifies and builds the version you name. The new image is in the window the next
+time it opens.
 
 **The list is not a guess.** kernel.org publishes one `sha256sums.asc` per
 series directory naming every tarball in it, so a version is listed exactly
@@ -284,8 +234,6 @@ when it can be both downloaded and verified -- about **1100 in v5.x, 770 in
 v6.x and 50 in v7.x**. One download describes a whole series, and it is kept
 in `.pyvm-kernels.json` for a day (`--no-cache` re-reads it); a published
 checksum never changes, so a cached one is as good as a fresh one.
-
-The same thing from the command line:
 
 ```sh
 python3 tools/get_kernel.py --list              # what kernel.org offers now
@@ -308,9 +256,8 @@ download or a failed build costs nothing to retry:
 | extract | `linux-<version>/` |
 | build | `Image-<version>`, via `tools/build_linux.sh` and the same `linux/pyvm.config` |
 
-The image is named after its version, which is also how the menu can tell them
-apart -- it reads the `Linux version` banner out of each one, so after fetching
-a few you arrow through `Linux 6.1.74`, `Linux 6.6.162`, and so on.
+The image is named after its version, and the window reads the `Linux version`
+banner out of each one, so after fetching a few you can pick between them.
 
 Two honest caveats:
 
@@ -330,41 +277,30 @@ which, and nothing else is touched when it fails.
 
 **6.6.162 was fetched and booted this way** to check the whole path works
 (clang 18, the `linux/patches/` fix applied cleanly, all of
-`tests/boot_linux.py` passed, networking included). It is worth knowing that a
-newer kernel is not automatically a faster boot here:
-
-| | instructions to the prompt | wall | decoded pages |
-|---|---|---|---|
-| Linux 6.1.74 | 48.4 M | 15.0 s | 451 |
-| Linux 6.6.162 | **42.7 M** | **16.3 s** | 469 |
-
-6.6 gets there in 12% fewer instructions but takes 8% longer, so its
-instruction mix costs this interpreter more per instruction. The number of
-decoded pages is almost the same, so that is not a decode-cache effect; beyond
-that we have not pinned it down.
+`tests/boot_linux.py` passed, networking included).
 
 ## Keeping your files
 
-pyvm can boot two different roots, and they behave very differently:
+pyvm can boot three different roots, and they behave very differently:
 
-| | | |
+| Root filesystem | | |
 |---|---|---|
-| `./run.sh` | `rootfs.cpio` as an **initramfs** | lives in RAM — **everything you write is gone at poweroff** |
-| `./run.sh --disk` | `disk.img`, a 64 MiB ext4 image | a real file on the host — **your changes are still there next boot** |
+| `alpine.img` | a 512 MiB ext4 image | a real file on the host — **your changes are still there next boot** |
+| `disk.img` | a 64 MiB ext4 image | the same, with busybox instead of a distribution |
+| `rootfs.cpio` | an **initramfs**, with `disk.img` attached | `/` is RAM — **what you write there is gone at poweroff** — but `/persist` is the disk and is kept, and that is where `apk` installs |
 
-So if you want the VM to remember what you did, boot with the disk:
-
-```sh
-./run.sh --disk            # or: make run-disk
-                           # or: python3 -m pyvm -k Image -d disk.img
-```
+**This is why the window starts on a disk.** The initramfs is the fastest to boot,
+and a root in RAM is a clean slate every time, but a root that forgets everything
+is a poor default.
 
 The guest says which one it got, right under the welcome banner:
 
 ```
 Storage: /dev/root - changes are saved
-Storage: initramfs (RAM) - changes are LOST at poweroff; boot with --disk to keep them
+Storage: initramfs (RAM) - changes are LOST at poweroff; boot from a disk to keep them
 ```
+
+(The second goes on to name `/persist` when a disk came along to be mounted there.)
 
 (`/proc/mounts` calls a `root=`-mounted device `/dev/root`; it is `/dev/vda`,
 the disk image.)
@@ -375,7 +311,7 @@ shell history:
 ```
 root@pyvm:~# echo "my notes" > /root/notes.txt
 root@pyvm:~# poweroff -f
-$ ./run.sh --disk
+    ... boot the same disk again ...
 root@pyvm:~# cat /root/notes.txt
 my notes
 ```
@@ -386,12 +322,10 @@ whatever Linux still had in its page cache is lost. Use it only to escape a
 wedged guest, and type `sync` first if you have just written something you care
 about. `tests/persist.py` checks all three.
 
-`--disk-ro` attaches the image read-only when you want a throwaway session that
-cannot alter it, and `tools/mkrootfs.py --ext4 disk.img --size 256` makes a
-bigger one. Note that `disk.img` is in `.gitignore`, so files you create inside
+`tools/mkrootfs.py --ext4 disk.img --size 256` makes a bigger one. Note that `disk.img` is in `.gitignore`, so files you create inside
 the guest stay on your machine and are not pushed to GitHub.
 
-Once a machine boots the way you want, the menu can
+Once a machine boots the way you want, the window can
 [name it and reopen it](#naming-a-vm-and-reopening-it) later -- the disk is what
 makes "reopen" mean your files are still there.
 
@@ -410,7 +344,7 @@ of guest RAM, the CPU and its registers, every device, and a copy of the disk --
 into `.pyvm-snapshots/<name>/`, then carries straight on. Later, thaw it:
 
 ```sh
-python3 -m pyvm --resume <name>      # or click Resume in the --gui window
+python3 -m pyvm --resume <name>      # or click Resume in the window
 ```
 
 and the guest picks up at the very next instruction. This is not a reboot and
@@ -421,7 +355,7 @@ contents of memory were written to disk and read back.
 ```
 root@pyvm:~# ./long-running-thing &
 root@pyvm:~# <Ctrl-A S>
-[pyvm] frozen as "snap-20261124-2213" -- resume it from the menu
+[pyvm] frozen as "snap-20261124-2213" -- resume it from the pyvm window
     ... quit, reboot your laptop, come back tomorrow ...
 $ python3 -m pyvm --resume snap-20261124-2213
 root@pyvm:~# jobs          # still running
@@ -436,7 +370,7 @@ NAT and any open connections are broken, exactly as if the cable had been
 unplugged and plugged back in. Everything inside the guest is untouched.
 
 Snapshots compress well (RAM is mostly zeros), but a big machine still makes a
-big file; delete the ones you are done with from the `--gui` window, or just
+big file; delete the ones you are done with from the window, or just
 `rm -r` their directories. `tests/test_snapshot.py` checks the save/restore is
 byte-exact, and `tests/snapshot_boot.py` proves the point end to end -- it boots
 Linux, writes a file that lives only in RAM, freezes, and finds it still there
@@ -444,15 +378,14 @@ after thawing in a brand-new process.
 
 ## Installing software: `curl`, `apk` and friends
 
-The busybox root filesystem is deliberately tiny: one static binary, no compiler,
-no package manager, and `curl: not found` (busybox provides `wget` instead).
-When you want real programs, boot the **Alpine Linux** image instead. It is the
-same kernel and the same VM, just a userland with a package manager:
+Every root filesystem pyvm builds has Alpine's `apk` in it, so `apk add
+<package>` works in all three ([how, below](#apk-on-the-busybox-roots)). The
+busybox roots are still deliberately tiny otherwise -- one static binary, no
+compiler, and `curl: not found` (busybox provides `wget` instead) -- so when you
+want a userland that behaves the way packages expect, boot the **Alpine Linux**
+image. It is the same kernel and the same VM, with a real distribution on it:
 
-```sh
-./run.sh --alpine          # builds alpine.img the first time, then boots it
-                           # or: make alpine && make run-alpine
-```
+`./run.sh` builds `alpine.img` the first time, and the window starts on it.
 
 `curl` and the CA certificates are already installed, and `apk` works against
 Alpine's real repositories over the network pyvm provides:
@@ -467,14 +400,12 @@ pyvm:~# apk add jq git python3 build-base
 built for riscv64. Because the image is an ext4 disk, anything you install
 **stays installed** across reboots.
 
-#### `apk` is slow, and interrupting it causes a confusing error
+#### Interrupting `apk` causes a confusing error
 
-Installing a package takes **minutes**, not seconds: `apk add sl` measured 367 s,
-`apk update` 416 s. Usually you should not do it in the guest at all --
-[install from the host](#install-from-the-host-not-inside-the-guest) instead,
-which takes seconds. If you do run it here, pass `--no-progress`, because the
-progress bar writes constantly to the emulated serial console and console I/O is
-one of the more expensive things this VM does.
+Inside the guest `apk update` takes about 15 s and a small package a little less.
+[Installing from the host](#install-from-the-host-not-inside-the-guest) is quicker
+still. In the guest, pass `--no-progress`: the progress bar writes constantly to
+the emulated serial console, one of the more expensive things this VM does.
 
 The trap is that `apk` looks hung, so you interrupt it and try again, and the
 first one has not finished letting go of its lock:
@@ -495,16 +426,13 @@ Do not stop the VM in the middle of an `apk` transaction (especially not with
 Ctrl-A X, which does not flush) — that can leave the package database
 half-written.
 
-#### HTTPS works, but verifying a certificate is slow
+#### HTTPS
 
-Expect TLS to be the slowest thing the guest does. Verifying a certificate
-chain means parsing a 217 KiB trust store and doing public-key maths, which at a
-few MIPS takes **tens of seconds**:
+TLS works; checking a certificate chain against the 217 KiB trust store is the
+expensive part, and takes about a second:
 
 ```
-curl http://example.com/                 -> 200 in   2 s
-curl https://dl-cdn.alpinelinux.org/     -> 200 in  29 s
-curl -k https://example.com/             -> 200 in   9 s   (verification skipped)
+curl https://dl-cdn.alpinelinux.org/     -> 200 in   1 s
 curl https://example.com/                -> fails
 ```
 
@@ -517,13 +445,109 @@ while the guest is still doing the maths, and curl then reporting
 succeeds. If you hit it, `-k` skips verification, `--cacert` with a trimmed
 bundle cuts the parsing cost, and plain HTTP is unaffected.
 
+### `apk` on the busybox roots
+
+Alpine's package manager is not only in the Alpine image: `tools/get_apk.py`
+fetches a statically linked `apk` and Alpine's signing keys, and `mkrootfs.py`
+bakes them into every root filesystem it builds. Three pieces go in:
+
+| in the image | what it is for |
+|---|---|
+| `/sbin/apk.static` | the package manager itself, static so it runs in a root with no libraries yet |
+| `/etc/apk/keys/*.rsa.pub` | the 17 RSA keys every index and package is verified against |
+| `/usr/bin/apk` | a wrapper that decides **where** to install, then calls `apk.static` |
+
+The wrapper exists because where an install should go depends on how you booted,
+and getting that wrong means losing it:
+
+```sh
+# root on a disk (alpine.img, disk.img): the root already persists, so apk
+# installs into / the way it normally would.
+# root in RAM (rootfs.cpio): apk installs into /persist instead.
+```
+
+`/persist` is the disk image that `/init` mounts when the root is an initramfs
+and a disk was attached (the window attaches `disk.img` when you
+pick `rootfs.cpio`). Two more things make a program installed
+there actually runnable, both done by `/init`:
+
+- **`/lib/ld-musl-riscv64.so.1` is symlinked into `/persist`.** A musl binary
+  names its loader by absolute path, so without this an installed program
+  cannot start at all -- the kernel has nothing to hand it to.
+- **`PATH` gains `/persist/{usr/,}{s,}bin`, and `LD_LIBRARY_PATH` is set** to
+  `/persist/lib:/persist/usr/lib`, so the program is found by name and finds its
+  own shared libraries.
+
+Because `apk` installs into the mounted disk and not into RAM, what you install
+from the initramfs boot is still there after a poweroff -- and since `disk.img`
+is a root you can also boot, it is a real root filesystem by then:
+boot it directly and the packages are simply in `/usr/bin`.
+
+#### The repositories are http, on purpose
+
+`/etc/apk/repositories` points at `http://dl-cdn.alpinelinux.org`, not https.
+That is not a shortcut around security: apk verifies every index and every
+`.apk` against the keys above, so what makes a download trustworthy is its
+signature, and the signature does not care how the bytes arrived. What https
+would add here is only a slower connection. Alpine's own tooling has always verified packages this
+way; see `/usr/bin/apk` in the guest, which says the same thing.
+
+#### What it costs
+
+`apk.static` is 3.0 MiB, which the initramfs has to carry and the kernel has to
+unpack on every boot. Measured with `tests/boot_phases.py` (RV64GC, 128 MiB,
+the same kernel, two runs each, to the shell prompt):
+
+| | `rootfs.cpio` | instructions to a prompt |
+|---|---|---|
+| without apk | 1.0 MiB | 47.3 M |
+| with apk | 4.1 MiB | 51.1 M (**+8%**) |
+
+Nearly all of it is the unpacking itself: the `initrd unpacked` landmark moves
+from 28.5 M to 36.9 M. A disk root pays none of this -- the image is read from
+as it is used -- and `--no-apk` builds the small initramfs back if you want it.
+
+Installing is not instant either, but it is usable: `apk add htop` (which pulls
+in musl, `ncurses-terminfo-base` and `libncursesw` too) took **46 s** in the
+guest with the C core, including fetching both package indexes.
+
+#### What it costs
+
+`apk.static` is 3.0 MiB, which the initramfs has to carry and the kernel has to
+unpack on every boot. Measured with `tests/boot_phases.py` (RV64GC, 128 MiB,
+the same kernel, two runs each, to the shell prompt):
+
+| | `rootfs.cpio` | instructions to a prompt |
+|---|---|---|
+| without apk | 1.0 MiB | 47.3 M |
+| with apk | 4.1 MiB | 51.1 M (**+8%**) |
+
+Nearly all of it is the unpacking: the `initrd unpacked` landmark moves from
+28.5 M to 36.9 M. A disk root pays none of it -- the image is read as it is
+used -- and `mkrootfs.py --no-apk` builds the small initramfs back.
+
+Installing is not instant either, but it is usable: `apk add htop`, which pulls
+in musl, `ncurses-terminfo-base` and `libncursesw` as well, took **46 s** in the
+guest with the C core, including fetching both package indexes.
+
+#### What this does not give you
+
+An install into `/persist` is reached through `PATH` and `LD_LIBRARY_PATH`, so
+it is not quite the same as having the package in `/`:
+
+- a program that looks for its own files under an absolute path such as
+  `/usr/share/...` will not find them -- they are under `/persist/usr/share`;
+- config a package drops in `/etc` lands in `/persist/etc`, where nothing else
+  reads it;
+- post-install scripts that expect to configure a system have nothing to
+  configure.
+
+For anything beyond "I want this tool at the prompt", boot a root that is a
+disk (`disk.img` or `alpine.img`) and let apk install into `/` normally.
+
 ### Install from the host, not inside the guest
 
-`apk` works in the guest but it is painfully slow there -- measured on this
-machine, `apk add sl` took **367 seconds** and `apk update` **416**. Nothing is
-wrong; the VM simply runs at a few MIPS, and unpacking a package is real work.
-
-So do it out here instead. If a riscv64 user-mode emulator is installed
+`apk` works in the guest, but it is quicker from outside. If a riscv64 user-mode emulator is installed
 (`qemu-user-static`, which also registers riscv64 with binfmt), `mkalpine.py`
 runs **the guest's own `apk`** on the host against the image's tree:
 
@@ -548,7 +572,7 @@ if you want it.
 
 ### Baking packages into a fresh image
 
-Installing inside the guest is slow — the VM runs at a few MIPS, so unpacking a
+Installing inside the guest is slow — every instruction is emulated, so unpacking a
 large package takes a while. `tools/mkalpine.py` can instead unpack packages on
 the host at build time, so they are present on the very first boot and need no
 network:
@@ -571,7 +595,7 @@ of your own.
 | userland | one static busybox | musl, busybox, `apk` |
 | packages | none | `apk add` anything in Alpine's riscv64 repos |
 
-Both are ordinary pyvm disks, so `--disk-ro`, `--net` and everything else work
+Both are ordinary pyvm disks, so everything else works
 the same way. Neither image is in git (`.gitignore`); `run.sh` and
 `tools/mkalpine.py` rebuild them.
 
@@ -589,10 +613,9 @@ pyvm:~# export ANTHROPIC_API_KEY=sk-ant-...
 pyvm:~# claude
 ```
 
-**Expect to wait.** It runs, at about 3 MIPS: `claude --version` took 36 minutes
-the first time and 30 after that, and `claude -p` 39 minutes to get as far as
-rejecting a missing key. A conversation with a real key has not been tested, and
-network timeouts may get in the way at this speed. [Freezing the
+**Expect to wait a little.** `claude --version` takes 60 s the first time and 43 s
+after that, and `claude -p` with a wrong key about 59 s to be turned away by the
+API. A conversation with a real key has not been tested. [Freezing the
 machine](#freezing-a-machine-snapshots) once `claude` is up saves repeating the
 startup, though connections open at that moment are lost.
 
@@ -730,31 +753,24 @@ ip route add default via 10.0.3.1`), and set up NAT on the host if it should
 reach further (`iptables -t nat -A POSTROUTING -s 10.0.3.0/24 -j MASQUERADE`).
 `--net tap,fd=N` uses a descriptor you opened yourself.
 
-### Capturing traffic
-
-`--net-dump FILE` writes every frame the NIC sees to a pcap file:
-
-```sh
-python3 -m pyvm -k Image -i rootfs.cpio --net-dump net.pcap
-tcpdump -nr net.pcap        # or open it in Wireshark
-```
-
 ## Command line
 
+The window covers everyday use. Scripts and the tests use the same options it
+produces:
+
 ```
+python3 -m pyvm                 open the window
 python3 -m pyvm [options]
   -k, --kernel IMAGE    Linux Image (or vmlinux ELF)
   -i, --initrd FILE     initramfs (cpio, optionally gzip'd)
-  -d, --disk FILE       raw disk image -> /dev/vda   (--disk-ro for read-only)
+  -d, --disk FILE       raw disk image -> /dev/vda
   -n, --net SPEC        network backend: user[,OPT=VAL...] (default), tap or none
-  --net-dump FILE       write every frame the NIC sees to FILE in pcap format
   -a, --append ARGS     kernel command line
                         default: "console=ttyS0 earlycon=sbi" (+ "root=/dev/vda rw" with --disk)
   -m, --mem MiB         RAM size (default 128)
+  --resume NAME         thaw a frozen machine
   --bios FILE           boot M-mode firmware (e.g. OpenSBI fw_jump.bin) instead of the
                         built-in Python SBI; the kernel is loaded at 0x80200000
-  --dtb FILE            use this device tree instead of the generated one
-  --dump-dtb FILE       write the generated device tree and exit
   --bare ELF            run a bare-metal program in M-mode (riscv-tests, HTIF tohost)
   --no-realtime         deterministic time: skip idle periods instead of sleeping
   --max-insns N         stop after N instructions
@@ -763,33 +779,56 @@ python3 -m pyvm [options]
 
 ## Performance
 
-Measured on one core of the development machine:
+Measured on a 12-core x86-64 WSL2 host with CPython 3.13, 128 MiB guest:
 
-| Workload (Linux 6.1.74, busybox initramfs) | CPython 3.13 |
+| Workload | time |
 |---|---|
-| tiny config (`tools/build_linux.sh`) → shell prompt | **~11 s** (~47 M instructions) |
-| the same, with `--net user` configured by DHCP | **~14 s** (the NIC costs nothing to boot) |
-| stock `defconfig` → shell prompt | ~33 s (~110 M instructions) |
-| average speed while booting | ~3.6–4.5 MIPS |
-| tight ALU loop | ~8 MIPS |
+| boot to shell prompt (busybox initramfs) | 0.6 s |
+| boot to shell prompt (Alpine) | 0.7 s |
+| `seq 1 20000 \| awk '{s+=$1} END {print s}'` | 1.9 s |
+| `md5sum` of 2 MiB | 0.2 s |
+| `gzip -c` of 1 MiB | 0.4 s |
+| shell loop, 3000 iterations | 0.6 s |
+| `ls -lR /` | 2.6 s |
+| Alpine: `apk update` | 15 s |
+| Alpine: `curl -I https://dl-cdn.alpinelinux.org/` | 1.1 s |
+
+Reproduce with `python3 tests/bench_guest.py --kernel Image --initrd rootfs.cpio`.
+
+### The engine
+
+`pyvm/native/core.c` is an RV64 interpreter in C. It covers:
+- RV64IMAC, F and D, and the Zicsr accesses the kernel makes all the time:
+  `sstatus`, the S-mode trap CSRs, `fcsr`, and the counters;
+- an Sv39 page walker with hardware A/D updates, a 4096-entry TLB and PMP;
+- S-mode exceptions (syscalls, page faults) and `sret`;
+- a cache of decoded instructions.
+
+Everything else is handed to Python one instruction at a time: M-mode traps and
+the SBI, MMIO devices, `wfi`, `sfence.vma`, page-crossing misaligned accesses,
+`RMM` rounding. Registers live in `ctypes` arrays that both sides use directly,
+so switching sides costs about a microsecond.
+
+Floating point runs on the host FPU with the guest's rounding mode, and the
+host's exception flags become `fflags`. The RISC-V rules the host does not
+follow are done by hand: canonical NaNs, saturating conversions, min/max,
+NaN-boxing and compare flags.
+
+The Python side implements every instruction, not only the ones it is handed, so
+it can serve as a reference: `tests/test_core.py` runs random programs, and random
+page tables and PMP settings, on both and requires identical results.
+
+The engine is compiled once into `~/.cache/pyvm/core-<hash>.so` with `cc` (`$CC`
+if set), so the first run takes about a second longer.
+
+How fast is that next to a "real" VM? KVM cannot help: the guest is RISC-V and
+the host x86. QEMU translates guest code to host machine code and is several times
+faster; closing that gap would take a binary translator.
 
 Networking is driven from the same loop as everything else: the backend's host
 sockets live on their own thread, the device is polled once per instruction
 batch, and an arriving packet wakes the hart out of `WFI` instead of waiting for
 the next timer tick, so round trips to the host cost about a millisecond.
-
-PyPy runs pyvm correctly but is only slightly faster (~5 MIPS), because the
-design is tuned for CPython.
-
-How it gets there:
-- each instruction word is decoded **once** into a specialised Python closure;
-  closures are memoized by instruction bits and cached per physical page;
-- guest RAM is an `mmap` viewed through typed `memoryview`s, so aligned
-  loads and stores are a single index operation;
-- data TLBs are dicts keyed per (privilege, SUM, MXR), so syscalls and
-  `copy_to_user` never flush them;
-- stores into pages holding decoded code take a slow path that invalidates only
-  the affected handlers, so self-modifying code and DMA stay coherent.
 
 ### Where a boot's instructions go
 
@@ -861,7 +900,7 @@ python3 tests/test_net.py -v        # 10/10 pass, incl. 256 KiB TCP both ways
 # look for it (says which ways of exiting are safe)
 python3 tests/persist.py --kernel Image --disk disk.img
 
-# the boot menu, against a fake curses window: drawing, keys, the argv it builds
+# what the window offers and the command line it builds
 python3 tests/test_launcher.py
 
 # the desktop window (skips itself where there is no display)
@@ -869,6 +908,7 @@ python3 tests/test_gui.py
 
 # a hostile guest: malformed virtqueues, PMP, resource exhaustion
 python3 tests/test_memsafe.py
+python3 tests/test_security.py
 
 # snapshots: byte-exact save/restore of RAM, registers and devices...
 python3 tests/test_snapshot.py
@@ -879,16 +919,27 @@ python3 tests/snapshot_boot.py --kernel Image --initrd rootfs.cpio
 # that it refuses to guess, and that the links land in the image
 python3 tests/test_applets.py
 
+# apk in the guest: that it, its keys and the repository list are baked in, and
+# that the wrapper installs into / on a disk root but into the mounted /persist
+# on an initramfs root -- getting that wrong loses the install at poweroff
+python3 tests/test_apk.py           # 13/13 pass, offline
+
 # where a boot spends its instructions (use this to check an optimisation)
 python3 tests/boot_phases.py --kernel Image --initrd rootfs.cpio --repeat 2
+
+# the C engine against the Python reference: random programs, then random page
+# tables, PMP entries and privilege modes -- no toolchain or kernel needed
+python3 tests/test_core.py
 ```
 
 ## Source layout
 
 ```
 pyvm/
-  cpu.py         hart state, CSRs, traps/interrupts, Sv39 MMU + TLBs, run loop
+  cpu.py         hart state, CSRs, traps/interrupts, MMU, PMP; drives the engine
   decode.py      RV64GC decoder -> per-instruction closures (incl. compressed)
+  native/        core.c, the engine: RV64 interpreter, MMU, PMP, FPU; and the
+                 ctypes loader that compiles it on first use
   fpu.py         exact IEEE-754 binary32/binary64 arithmetic for F/D
   sbi.py         built-in SBI firmware
   machine.py     board: RAM, bus, device tree, image loading, main loop, idle
@@ -899,12 +950,11 @@ pyvm/
                  virtio.py      shared virtio-mmio v2 transport (registers, virtqueues)
                  virtio_blk.py  block device  -> /dev/vda
                  virtio_net.py  network device -> eth0
-  launcher.py    the boot menu: finds images, reads their versions, builds argv
-  gui.py         the --gui desktop window (Tk): same settings, plus Resume
+  gui.py         the window (Tk)
+  launcher.py    what the window offers: finds images, reads their versions, builds argv
   net/           slirp.py  user-mode NAT gateway: ARP, DHCP, DNS, ICMP, UDP, TCP
                  tap.py    host TAP device
                  frame.py  Ethernet/ARP/IPv4/ICMP/UDP/TCP headers and checksums
-                 pcap.py   --net-dump writer
 linux-6.1.74/     Linux source (patched); built out of tree in build-pyvm-<mode>/
 linux/pyvm.config kernel config fragment
 linux/patches/    kernel fixes applied by build_linux.sh
@@ -915,8 +965,8 @@ tools/
   mkalpine.py     build an Alpine riscv64 root filesystem with apk and curl,
                   resolving .apk dependencies from APKINDEX itself
 tests/            riscv-tests runner, Linux boot test, network stack test,
-                  disk persistence test, boot menu test, desktop launcher test,
-                  snapshot save/restore test + boot-freeze-resume test
+                  disk persistence test, window tests, snapshot tests, hostile
+                  guest tests, engine-versus-reference test
 ```
 
 ## Memory isolation
@@ -924,23 +974,27 @@ tests/            riscv-tests runner, Linux boot test, network stack test,
 - **Guest from host.** Guest RAM is one `mmap`. Every guest address is translated
   to an offset into it and range-checked before use; anything else goes to a
   device's register handler or faults. There are no host pointers for a guest to
-  forge.
+  forge. The engine is C, so here a mistake would matter: every access goes
+  through one translation routine that only yields offsets inside guest RAM, and
+  none crosses a page.
 - **Processes from each other and from the kernel.** The Sv39 page tables,
   including the U, R/W/X and SUM/MXR rules, are checked when a translation is
-  first used. The software TLBs that cache the result are separate per privilege
-  level, and flushed on `satp` writes and `sfence.vma`.
+  first used. The TLB keeps the page's permissions and they are checked against
+  the current privilege on every access; it is flushed on `satp` writes and `sfence.vma`.
 - **Kernel from firmware.** With the built-in SBI the firmware is Python code
   outside guest memory. With `--bios`, PMP protects it.
 - **Devices.** Virtqueues are guest-written, so each descriptor is checked to lie
   in guest RAM, chains cannot loop, and disk requests cannot pass the end of the
   image. A driver that breaks the rules gets `DEVICE_NEEDS_RESET`.
-- **Host resources.** TLBs, decoded code, network buffers and sockets all have
+- **Host resources.** TLBs, decoded instructions, network buffers and sockets all have
   ceilings, so a guest cannot exhaust the host through them.
 
 What this does not cover: pyvm runs as an ordinary process with your
-permissions, with no OS sandbox around it. With `--net user` the guest can reach
-services on the host's loopback through 10.0.2.2, unless `restrict=on`. Only
-resume snapshots you trust. `tests/test_memsafe.py` plays the hostile guest.
+permissions, with no OS sandbox around it, so a bug in the C engine would not be
+contained by anything else. With `--net user` the guest can reach
+services on the host's loopback through 10.0.2.2, unless `restrict=on`; choose
+Network `none` for a guest you do not trust. Only resume snapshots you trust. `tests/test_memsafe.py` and
+`tests/test_security.py` play the hostile guest.
 
 ## Limitations
 

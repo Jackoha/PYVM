@@ -15,10 +15,6 @@ class Break(Exception):
     """
 
 
-class Refetch(Break):
-    """The decoded page being executed was invalidated; re-fetch at cpu.pc."""
-
-
 class VMError(Exception):
     """Unrecoverable emulator condition (bad image, trap with no handler, ...)."""
 
