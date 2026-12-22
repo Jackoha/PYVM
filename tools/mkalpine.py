@@ -45,12 +45,12 @@ BRANCH = 'v3.20'
 ARCH = 'riscv64'
 DEFAULT_PKGS = ['curl', 'ca-certificates']
 
-# Claude Code, baked into the image (see --claude-code).  1.0.128 is the last
-# release that ships as a single bundled cli.js with no required dependencies, so
-# it runs under Node on any CPU; 2.x switched to a native binary built only for
-# x86-64/arm64, which cannot run on riscv64.  Node itself is packaged for riscv64
-# only on Alpine's rolling `edge`, so --claude-code builds from there.
-CLAUDE_CODE_VERSION = '1.0.128'
+# Claude Code, baked into the image (see --claude-code).  2.1.112 is the last
+# release that ships as a single bundled cli.js, which runs under Node on any
+# CPU; from 2.1.113 the package only installs a native binary, and there is none
+# for riscv64.  Node itself is packaged for riscv64 only on Alpine's rolling
+# `edge`, so --claude-code builds from there.
+CLAUDE_CODE_VERSION = '2.1.112'
 CLAUDE_CODE_BRANCH = 'edge'
 CLAUDE_CODE_PKGS = ['nodejs', 'ripgrep', 'git']   # Node runs it; rg/git it expects to find
 NPM_REGISTRY = 'https://registry.npmjs.org'
@@ -265,7 +265,9 @@ def bake_claude_code(tree, version):
 CLAUDE_LAUNCHER = """#!/bin/sh
 # There is no riscv64 build of the bundled ripgrep; use Alpine's.
 export USE_BUILTIN_RIPGREP=0
-# Keep compiled bytecode on disk: compiling the 9 MB bundle dominates startup.
+# Newer releases are native binaries that do not exist for riscv64.
+export DISABLE_AUTOUPDATER=1
+# Keep compiled bytecode on disk: compiling the 13 MB bundle dominates startup.
 export NODE_COMPILE_CACHE="${NODE_COMPILE_CACHE:-$HOME/.cache/node-compile}"
 # Node gives each address 500 ms to connect, then moves on to IPv6, which the VM
 # does not have.  While Claude Code starts it is too busy to notice in time that
@@ -527,7 +529,7 @@ def main():
                         'PATH (implies --branch edge; needs an API key and networking to run)')
     p.add_argument('--claude-code-version', default=CLAUDE_CODE_VERSION, metavar='V',
                    help='which Claude Code to bake (default %s, the last pure-JS release; '
-                        '2.x is a native binary with no riscv64 build)' % CLAUDE_CODE_VERSION)
+                        'later ones are native binaries with no riscv64 build)' % CLAUDE_CODE_VERSION)
     p.add_argument('--branch', default=BRANCH)
     p.add_argument('--arch', default=ARCH)
     p.add_argument('--mirror', default=MIRROR)
